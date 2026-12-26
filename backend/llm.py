@@ -163,7 +163,9 @@ def embed(texts):
 def remote_embed(texts):
     model = os.getenv('EMBEDDING_MODEL', '').strip()
     base = os.getenv('EMBEDDING_BASE_URL') or os.getenv('LLM_BASE_URL', '')
-    key = os.getenv('EMBEDDING_API_KEY') or os.getenv('LLM_API_KEY', '')
+    key = os.getenv('EMBEDDING_API_KEY')
+    if not key and base.rstrip('/') == os.getenv('LLM_BASE_URL', '').rstrip('/'):
+        key = os.getenv('LLM_API_KEY', '')
     if not model or not base or not key:
         return None
     try:
@@ -178,5 +180,5 @@ def remote_embed(texts):
             if len(result) != len(texts):
                 raise ValueError('Embedding count mismatch')
             return result
-    except (httpx.HTTPError, ValueError, KeyError) as exc:
+    except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
         raise ModelError('Embedding 服务调用失败；未将词频向量当作语义向量。请检查配置。') from exc

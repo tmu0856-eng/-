@@ -1,0 +1,58 @@
+/* 引用演进与研究问题 */
+.insight-panel{padding:24px;overflow-wrap:anywhere}
+.insight-panel h2{font-size:18px;margin:0 0 5px}
+.insight-panel h3{font-size:16px;line-height:1.55;margin:6px 0 12px}
+.insight-panel p{line-height:1.8;margin:6px 0 14px}
+.insight-panel .btn-row{justify-content:flex-start}
+.insight-panel .btn{flex-shrink:0}
+#path-focus{display:block;margin:8px 0;width:100%;padding:11px;color:var(--ink)}
+.path-list{margin:24px 0}
+.path-step{display:grid;grid-template-columns:108px minmax(0,1fr);position:relative;padding-bottom:16px}
+.path-step:not(:last-child):before{content:"";position:absolute;left:90px;top:25px;height:100%;width:1px;background:#c7d9d1}
+.path-date,.insight-meta,.relation-row span{font-size:12px;color:#61736a;font-variant-numeric:tabular-nums}
+.path-date{position:relative;padding-top:15px}
+.path-date:after{content:"";position:absolute;top:20px;left:85px;width:11px;height:11px;border-radius:50%;background:#a4bfb0;box-shadow:0 0 0 4px white}
+.path-current .path-date:after{background:var(--green)}
+.path-card{padding:15px 19px;border:1px solid var(--line);border-radius:10px}
+.path-card p,.gap-source{font-size:13px;color:#51625b}
+.path-current .path-card{border-color:#91c4ad;background:#f5faf5}
+.path-current .insight-meta,.path-current .path-date{color:var(--green-dark);font-weight:600}
+.path-proof,.gap-scope{margin:13px 0;font-size:13px}
+.insight-panel summary{color:var(--green-dark);cursor:pointer}
+.path-proof section{padding:15px 0;border-bottom:1px solid var(--line)}
+.insight-panel blockquote{border-left:3px solid #9bb9ab;padding:8px 15px;margin:10px 0;background:#f4f7f3;white-space:pre-wrap;color:#40564a;line-height:1.8}
+.relation-row{display:grid;grid-template-columns:190px minmax(0,1fr) auto;align-items:center;gap:12px;padding:11px 0;border-top:1px solid var(--line)}
+.path-select{background:none;border:0;padding:0;text-align:left;color:var(--green-dark);font-size:13px}
+.path-select:hover{text-decoration:underline}
+.gap-heading,.gap-source,.insight-options{display:flex;gap:12px;align-items:center;justify-content:space-between}
+.gap-options{display:grid;gap:6px;max-height:235px;overflow:auto;padding:12px;background:#f7f9f6;margin-top:10px}
+.insight-options{justify-content:flex-start;flex-wrap:wrap;font-size:13px}
+.insight-panel input,.reading-actions input{accent-color:var(--green);vertical-align:middle}
+.gap-summary{margin-top:24px;background:#f2f7f1;border-radius:8px;padding:12px 16px;color:var(--green-dark)}
+.gap-item{padding:22px 0;border-top:1px solid var(--line)}
+.gap-verdict{font-size:12px;color:#79561f;background:#faf3e3;border-radius:5px;padding:3px 8px}
+.gap-statement{font-size:16px;font-weight:500}
+.gap-source{margin-bottom:8px}
+@media(max-width:680px){
+  .insight-panel{padding:15px}
+  .path-step,.relation-row{display:block}
+  .path-step:not(:last-child):before,.path-date:after{display:none}
+  .path-date{padding:0 0 6px}
+  .path-card{padding:12px}
+  .path-select{display:block;margin:6px 0}
+  .gap-heading,.gap-source{flex-wrap:wrap;gap:6px;margin-bottom:12px}
+}
+/* 段落联动 */
+#pdf-page:has(#parallel-box){min-height:0}
+#page-image{cursor:crosshair}
+#parallel-box{position:absolute;pointer-events:none;border:1.5px solid #298566;background:#48a77f21;box-shadow:0 0 0 2px #ffffff90;border-radius:3px}
+.text-block{display:flow-root;position:relative;border-radius:3px}
+.text-block.aligned-hit{background:#f2f8ef;box-shadow:0 0 0 6px #f2f8ef}
+.block-translate{float:right;line-height:1.5;padding:2px 7px;border-radius:4px;margin-left:6px;color:var(--green-dark);font-size:11px;background:#edf5ed;border:1px solid #d3e3d5}
+.block-translate:hover,.block-translate:focus-visible{background:var(--green);color:white}
+.block-translate:disabled{cursor:wait;opacity:.55}
+.parallel-translation{border-left:2px solid #86b9a3;margin-top:6px;padding:4px 10px;background:#f1f7f4;color:#185545;font-size:13px;line-height:1.85;clear:both}
+.reading-actions label{display:flex;align-items:center;gap:5px}
+
+.path-context:not(:empty){margin:10px 0}
+.path-context .citation-location{width:100%;margin:5px 0}

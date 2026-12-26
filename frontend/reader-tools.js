@@ -19,6 +19,7 @@ function captureReaderPosition(focusId='') {
   return {pid:state.reader,page:state.page,highlight:state.highlight,focusId,
     windowY:window.scrollY,pdfScroll:$('#pdf-pane')?.scrollTop||0,textScroll:$('#text-pane')?.scrollTop||0,
     tocScroll:$('.toc')?.scrollTop||0,translated:state.translated,
+    parallel:state.parallelBlocks?.slice()||[],
     translation:state.translated?$('#page-text')?.textContent:null};
 }
 
@@ -58,6 +59,7 @@ async function positionReader(version) {
   }
   state.restoringReader=true;
   if(snapshot) {
+    if(snapshot.parallel?.length)showParallelBlocks(snapshot.parallel);
     if(snapshot.translated&&snapshot.translation!=null) {
       $('#page-text').textContent=snapshot.translation;
       $('#text-label').textContent='TRANSLATION / 中文译文';state.translated=true;
@@ -172,4 +174,20 @@ async function showVisualResults(pid=state.reader) {
 async function showCachedVisual(page,pid=state.reader) {
   const value=await api(`/api/papers/${pid}/visual-cache/${page}`);
   showVisualPageResult(value,pid);
+}
+
+// 题录与原句可能包含换行、连字符。只在当前页唯一匹配时高亮文本块。
+function locateReaderExcerpt(pg,anchor) {
+  const compact=s=>s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+  const query=compact(anchor.excerpt);
+  const candidates=pg.blocks.map((block,i)=>({i,text:compact(block.text),bbox:block.bbox}));
+  for(const length of [query.length,56,28]){
+    const prefix=query.slice(0,length);
+    if(prefix.length<12)break;
+    const hits=candidates.filter(b=>b.text.includes(prefix));
+    if(hits.length!==1)continue;
+    anchor.id='text-block-'+hits[0].i;
+    if(hits[0].bbox?.length===4)state.highlight=hits[0].bbox;
+    return;
+  }
 }

@@ -96,6 +96,38 @@ def test_model_text_without_tools_is_never_displayed_as_answer(client, monkeypat
     assert 'Fabricated' not in response.text
 
 
+def test_missing_evidence_replans_once_within_scope(client, monkeypatch):
+    monkeypatch.setattr(llm, 'complete', lambda *a, **kw: {'sub_queries':[{'query':'optimizer'}]})
+    turns(monkeypatch, {'role':'assistant','tool_calls':[call('search_evidence', {'query':'zznomatch'})]},
+          {'role':'assistant', 'content':'done'})
+    final_claim(monkeypatch)
+    result = list(agent.run('Find Adam', ['alpha']))[-1]['data']
+    assert result['tool_calls'] == 2 and result['mode'] == 'generated'
+    assert {s['paper_id'] for s in result['sources']} == {'alpha'}
+    assert sum(t['tool']=='replan' for t in result['trace']) == 1
+
+
+@pytest.mark.parametrize('bad_claim', ['Unverified ||| S99\n', 'Unverified 95.55 ||| S1\n'])
+def test_invalid_citation_is_replaced_and_revalidated(client, monkeypatch, bad_claim):
+    monkeypatch.setattr(llm, 'complete', lambda *a, **kw: {'sub_queries':[{'query':'learning rate'}]})
+    turns(monkeypatch, {'role':'assistant','tool_calls':[call('search_evidence', {'query':'Adam'})]},
+          {'role':'assistant', 'content':'done'})
+    drafts = iter([bad_claim, 'Learning rate is 0.001. ||| S1\n'])
+    monkeypatch.setattr(llm, 'complete_stream', lambda *a, **kw: iter([next(drafts)]))
+    events = list(agent.run('What rate?', ['alpha']))
+    assert 'Unverified' not in json.dumps(events)
+    assert '0.001' in events[-1]['data']['answer']
+    assert events[-1]['data']['tool_calls'] == 2
+
+
+def test_catalog_order_cannot_override_all_library_relevance(client):
+    db.execute("UPDATE papers SET created='2027-01-01' WHERE id='beta'")
+    db.execute("UPDATE chunks SET text='optimizer' WHERE paper_id='beta'")
+    session = agent.Session(None, False)
+    out = session.execute('search_evidence', '{"query":"Adam optimizer rate","limit":1}')[0]
+    assert out['sources'][0]['paper_id'] == 'alpha'
+
+
 def test_budget_stops_repeated_calls(client, monkeypatch):
     requests = turns(monkeypatch, *[{'role':'assistant', 'tool_calls':[call('library_catalog', {}, f'c{i}')]} for i in range(4)])
     response = client.post('/api/ask', json={'question':'Find evidence', 'agent':True}).json()

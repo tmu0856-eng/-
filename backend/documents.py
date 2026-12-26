@@ -404,16 +404,39 @@ def refresh_structure(pid, jid=None):
 
 
 def version_diff(left, right):
-    a = db.rows('SELECT text FROM pages WHERE paper_id=? ORDER BY page', (left,))
-    b = db.rows('SELECT text FROM pages WHERE paper_id=? ORDER BY page', (right,))
+    a = db.rows('SELECT page,text FROM pages WHERE paper_id=? ORDER BY page', (left,))
+    b = db.rows('SELECT page,text FROM pages WHERE paper_id=? ORDER BY page', (right,))
     if not a or not b:
         raise ValueError('两个版本均需完成解析。')
     # 比较规范化后的段落内容，不仅比较文件字节或文件名。
-    aa = [p.strip() for page in a for p in page['text'].split('\n') if p.strip()]
-    bb = [p.strip() for page in b for p in page['text'].split('\n') if p.strip()]
+    def lines(pages):
+        return [(line.strip(), p['page']) for p in pages for line in p['text'].splitlines() if line.strip()]
+
+    def excerpts(rows):
+        # 保留每段实际所在页，跨页替换不能把后一页的内容标成前一页。
+        parts, left_chars = [], 1800
+        for line, page in rows:
+            if parts:
+                left_chars -= 1
+            if left_chars <= 0:
+                break
+            if not parts or parts[-1]['page'] != page:
+                parts.append({'page': page, 'text': ''})
+            part = parts[-1]
+            part['text'] += ('\n' if part['text'] else '') + line[:left_chars]
+            left_chars -= len(line)
+        return parts
+
+    old, new = lines(a), lines(b)
+    aa, bb = [x[0] for x in old], [x[0] for x in new]
     matcher = SequenceMatcher(None, aa, bb, autojunk=True)
-    changes = []
+    changes, count = [], 0
     for tag, i, j, k, l in matcher.get_opcodes():
         if tag != 'equal':
-            changes.append({'kind': tag, 'before': '\n'.join(aa[i:j])[:1800], 'after': '\n'.join(bb[k:l])[:1800]})
-    return {'similarity': round(matcher.ratio(), 3), 'change_count': len(changes), 'changes': changes[:80], 'truncated': len(changes) > 80}
+            count += 1
+            if count <= 80:
+                before, after = excerpts(old[i:j]), excerpts(new[k:l])
+                changes.append({'kind': tag, 'before_parts': before, 'after_parts': after,
+                                'before': '\n'.join(p['text'] for p in before),
+                                'after': '\n'.join(p['text'] for p in after)})
+    return {'similarity': round(matcher.ratio(), 3), 'change_count': count, 'changes': changes, 'truncated': count > 80}

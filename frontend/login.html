@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="light">
   <meta name="description" content="登录研舟 ResearchDock，管理文献、核对证据、继续研究。">
   <title>登录 · 研舟 ResearchDock</title>
-  <link rel="stylesheet" href="/login.css?v=20261116a">
-  <script src="/login.js?v=20261116a" defer></script>
+  <link rel="stylesheet" href="/login.css?v=20261226a">
+  <script src="/login.js?v=20261226a" defer></script>
 </head>
 <body>
   <main class="login-layout">
@@ -64,6 +64,7 @@
           <p class="caps-lock" id="caps-lock" hidden>大写锁定已开启</p>
           <div class="feedback-slot"><p id="login-feedback" class="login-feedback" role="status" aria-live="polite"></p></div>
           <button class="login-submit" id="login-submit" type="submit"><span class="button-label">进入研究空间</span><svg class="submit-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg><span class="button-spinner" hidden aria-hidden="true"></span></button>
+          <button class="login-submit" id="quick-login-btn" type="button" hidden style="margin-top:10px;background:transparent;color:#1d4234;border:1px solid #1d4234"><span class="button-label">评审一键体验（免输密码）</span></button>
         </form>
         <div class="account-help"><span>第一次使用？</span><button type="button" id="account-help" aria-expanded="false" aria-controls="account-help-text">如何获取账号 <span aria-hidden="true">↗</span></button></div>
         <p class="help-text" id="account-help-text" hidden>请使用项目提供的访问账号。如需获取账号或重置密码，请联系项目负责人。</p>

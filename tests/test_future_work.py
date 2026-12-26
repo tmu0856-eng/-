@@ -175,3 +175,46 @@ def test_latest_search_outage_is_explicit(library,monkeypatch):
     monkeypatch.setattr(research,'arxiv_search',fail)
     value=research.discover_later_work(STATEMENT,'alpha')
     assert value['error'] and not value['candidates']
+
+
+def test_gap_report_merges_wrapped_sentences_and_ignores_references(library):
+    wrapped = STATEMENT.replace('of Adam', 'of\nAdam')
+    db.execute("UPDATE pages SET text=? WHERE paper_id='alpha'",
+               ('Limitations and Future Work\n\n' + wrapped + '\nReferences\n' + OTHER_SENTENCES[0],))
+    db.execute("UPDATE pages SET text=? WHERE paper_id='beta'", (STATEMENT,))
+    report = research.future_work_report()
+    assert report['examined'] == 2 and report['open_count'] == 1
+    assert report['items'][0]['statement'] == STATEMENT
+    assert not report['items'][0]['candidates']
+    assert {o['paper_id'] for o in report['items'][0]['origins']} == {'alpha', 'beta'}
+
+
+def test_gap_api_excludes_newer_revision_of_same_work(library):
+    from fastapi.testclient import TestClient
+    from backend.app import app
+    db.execute("UPDATE papers SET arxiv_id='2201.12345',version=1 WHERE id='alpha'")
+    db.execute("UPDATE papers SET arxiv_id='2201.12345',version=2 WHERE id='beta'")
+    client = TestClient(app)
+    result = client.post('/api/research/gaps', json={'paper_ids': ['alpha']}).json()
+    assert not result['items'][0]['candidates']
+    assert not result['model_used']
+    for selection in (['missing'], ['alpha'] * 21):
+        assert client.post('/api/research/gaps', json={'paper_ids': selection}).status_code == 422
+
+
+def test_chinese_future_questions_and_exclusions():
+    text = '未来研究需要对不同规模的数据集分别进行独立评估。我们采用了梯度下降。'
+    assert list(research._direction_sentences(text)) == [text.split('。')[0] + '。']
+    assert not list(research._direction_sentences('To provide a reference for future work, we report baseline scores.'))
+    assert not list(research._direction_sentences('We address these limitations by introducing new data.'))
+
+
+def test_evolution_paths_prioritize_length_then_rank_and_skip_cycles():
+    nodes = [{'id': k, 'rank': 0.4 if k == 'b' else 0.1} for k in 'abcdefg']
+    edges = [{'source': x, 'target': y, 'chronological': x != 'e'}
+             for x, y in ['ba', 'ca', 'db', 'dc', 'ed', 'fg', 'gf', 'aa']]
+    paths = research.evolution_paths(nodes, edges)
+    assert paths['a'] == paths['d'] == ['a', 'b', 'd']
+    assert paths['c'] == ['a', 'c', 'd']
+    for key in 'efg':
+        assert paths[key] == [key]

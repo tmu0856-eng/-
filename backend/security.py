@@ -16,6 +16,10 @@ def enabled():
     return bool(os.getenv('DEMO_PASSWORD',''))
 
 
+def quick_login_enabled():
+    return enabled() and os.getenv('DEMO_QUICK_LOGIN','0')=='1'
+
+
 def authenticated(request):
     if not enabled():
         return True

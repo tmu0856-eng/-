@@ -1,10 +1,11 @@
-"""本地交叉编码器精排，仅返回已有且带原文锚点的证据。"""
+"""本地或远程 API 交叉编码器精排，仅返回已有且带原文锚点的证据。"""
 import json
 import os
 import threading
 import time
 from pathlib import Path
 
+import httpx
 import numpy as np
 
 from . import db, llm
@@ -16,8 +17,33 @@ _MODEL = _TOKENIZER = _MODEL_KEY = None
 _RUNTIME = {'state': 'idle', 'device': '', 'error': '', 'last_candidates': 0, 'last_ms': None}
 
 
+def provider():
+    value = os.getenv('RERANKER_PROVIDER', 'local').strip().lower() or 'local'
+    return value if value in ('local', 'api') else 'local'
+
+
 def configured():
-    return bool(os.getenv('RERANKER_MODEL', '').strip())
+    model = os.getenv('RERANKER_MODEL', '').strip()
+    if not model:
+        return False
+    if provider() == 'api':
+        return bool(_api_url() and _api_key())
+    return True
+
+
+def _api_url():
+    base = (os.getenv('RERANKER_BASE_URL') or os.getenv('EMBEDDING_BASE_URL') or '').strip().rstrip('/')
+    if not base:
+        return ''
+    return base if base.endswith('/rerank') else f'{base}/rerank'
+
+
+def _api_key():
+    key = os.getenv('RERANKER_API_KEY', '').strip()
+    base = os.getenv('EMBEDDING_BASE_URL', '').strip().rstrip('/')
+    if not key and base and _api_url() == base + '/rerank':
+        key = os.getenv('EMBEDDING_API_KEY', '').strip()
+    return key
 
 
 def _integer(name, default, low, high):
@@ -40,6 +66,11 @@ def model_path():
 
 
 def identity():
+    if provider() == 'api':
+        model = os.getenv('RERANKER_MODEL', '').strip()
+        if not model or not _api_url() or not _api_key():
+            raise llm.ModelError('远程 Reranker 缺少 RERANKER_MODEL、RERANKER_BASE_URL 或密钥。')
+        return f'api:{model}'
     if os.getenv('RERANKER_MODEL', '').strip() != MODEL_ID:
         raise llm.ModelError('本地精排适配器仅支持 BAAI/bge-reranker-v2-m3。')
     try:
@@ -52,8 +83,39 @@ def identity():
         raise llm.ModelError('Reranker 本地文件未就绪，请先下载 bge-reranker-v2-m3。') from exc
 
 
+def _score_api(query, passages):
+    url, key, model = _api_url(), _api_key(), os.getenv('RERANKER_MODEL', '').strip()
+    if not url or not key or not model:
+        raise llm.ModelError('远程 Reranker 缺少地址、密钥或模型名。')
+    started = time.monotonic()
+    payload = {'model': model, 'query': query, 'documents': passages, 'top_n': len(passages), 'return_documents': False}
+    try:
+        with httpx.Client(timeout=httpx.Timeout(30, connect=10), trust_env=False) as client:
+            response = client.post(url, json=payload, headers={'Authorization': f'Bearer {key}'})
+            response.raise_for_status()
+            data = response.json()
+        results = data.get('results') or data.get('data')
+        if not isinstance(results, list) or len(results) != len(passages):
+            raise ValueError('Invalid rerank response count')
+        scores = np.full(len(passages), np.nan, dtype=np.float64)
+        for item in results:
+            idx = int(item['index'])
+            val = float(item.get('relevance_score', item.get('score')))
+            if not 0 <= idx < len(passages) or not np.isfinite(val):
+                raise ValueError('Invalid rerank index or score')
+            scores[idx] = val
+        if not np.isfinite(scores).all():
+            raise ValueError('Incomplete rerank scores')
+        _RUNTIME.update(state='ready', device='remote-api', error='', last_candidates=len(passages),
+                        last_ms=round((time.monotonic() - started) * 1000, 1))
+        return scores.tolist()
+    except Exception as exc:
+        _RUNTIME.update(state='error', device='remote-api', error='远程 Reranker API 调用失败，请检查地址、密钥与配额。')
+        raise llm.ModelError(_RUNTIME['error']) from exc
+
+
 def score(query, passages):
-    """返回原始相关性分数，不代表事实正确概率；每个进程只加载一次模型。"""
+    """返回原始相关性分数，不代表事实正确概率；本地模式每个进程只加载一次模型。"""
     global _MODEL, _TOKENIZER, _MODEL_KEY
     if not configured():
         raise llm.ModelError('尚未配置 Reranker。')
@@ -61,6 +123,8 @@ def score(query, passages):
         return []
     if len(passages) > 80:
         raise llm.ModelError('单次精排候选最多 80 条。')
+    if provider() == 'api':
+        return _score_api(query, passages)
     batch = _integer('RERANKER_BATCH_SIZE', 4, 1, 16)
     max_length = _integer('RERANKER_MAX_LENGTH', 512, 32, 8192)
     key = (str(model_path()), identity(), os.getenv('RERANKER_DEVICE', 'auto'))
@@ -121,5 +185,5 @@ def status():
             revision = identity()
     except llm.ModelError as exc:
         error, count, max_length = str(exc), 0, 0
-    return {'configured': configured(), 'model': os.getenv('RERANKER_MODEL', ''), 'revision': revision,
+    return {'configured': configured(), 'provider': provider(), 'model': os.getenv('RERANKER_MODEL', ''), 'revision': revision,
             'candidates': count, 'max_length': max_length, 'runtime': dict(_RUNTIME), 'error': error}

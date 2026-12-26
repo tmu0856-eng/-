@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import agent, charts, conversation, db, documents, embeddings, llm, research, retrieval, reranker, security, visual
+from . import agent, charts, conversation, db, documents, embeddings, llm, parallel_text, research, retrieval, reranker, security, visual
 
 
 def scheduler(stop):
@@ -80,11 +80,11 @@ async def basic_headers(request, call_next):
         if origin.rstrip('/') != str(request.base_url).rstrip('/'):
             return JSONResponse({'detail': '拒绝跨站修改请求'}, status_code=403)
     if security.enabled() and request.url.path.startswith('/api/'):
-        exempt={'/api/auth/status','/api/auth/login','/api/health'}
+        exempt={'/api/auth/status','/api/auth/login','/api/auth/quick-login','/api/health'}
         if request.url.path not in exempt and not security.authenticated(request):
             return JSONResponse({'detail':'请先登录评审账号'},status_code=401)
         ip=request.client.host if request.client else 'unknown'
-        if request.url.path=='/api/auth/login' and not security.within_limit(('login',ip),5):
+        if request.url.path in ('/api/auth/login','/api/auth/quick-login') and not security.within_limit(('login',ip),5):
             return JSONResponse({'detail':'登录尝试过于频繁，请一分钟后重试'},status_code=429)
         if request.method=='POST' and request.url.path not in exempt:
             try:limit=max(1,min(60,int(os.getenv('DEMO_REQUESTS_PER_MINUTE','10'))))
@@ -122,7 +122,8 @@ def health():
 
 @app.get('/api/auth/status')
 def auth_status(request: Request):
-    return {'enabled':security.enabled(),'authenticated':security.authenticated(request)}
+    return {'enabled':security.enabled(),'authenticated':security.authenticated(request),
+            'quick_login':security.quick_login_enabled()}
 
 
 class Login(BaseModel):
@@ -134,6 +135,16 @@ class Login(BaseModel):
 def login(body: Login):
     if not security.credentials(body.username,body.password):
         raise HTTPException(401,'账号或密码不正确')
+    response=JSONResponse({'ok':True})
+    response.set_cookie(security.COOKIE,security.create_session(),max_age=8*3600,httponly=True,
+                        secure=os.getenv('DEMO_COOKIE_SECURE','0')=='1',samesite='strict')
+    return response
+
+
+@app.post('/api/auth/quick-login')
+def quick_login():
+    if not security.quick_login_enabled():
+        raise HTTPException(403,'未启用评审一键体验')
     response=JSONResponse({'ok':True})
     response.set_cookie(security.COOKIE,security.create_session(),max_age=8*3600,httponly=True,
                         secure=os.getenv('DEMO_COOKIE_SECURE','0')=='1',samesite='strict')
@@ -159,6 +170,8 @@ def reranker_status():
 
 @app.post('/api/embeddings/reindex')
 def embedding_reindex():
+    if embeddings.reuse_cache():
+        raise HTTPException(422, '当前仅复用已有向量，未开放远程重建索引。')
     if not embeddings.configured():
         raise HTTPException(422, '尚未配置 Embedding 模型。')
     embeddings.space_id()
@@ -498,6 +511,15 @@ def translate(pid: str, body: Translation):
     return {'page': body.page, 'content': translate_page(pid, body.page)}
 
 
+class ParallelTranslation(Translation):
+    block_index: int | None = Field(default=None, ge=0, strict=True)
+
+
+@app.post('/api/papers/{pid}/parallel')
+def parallel_page(pid: str, body: ParallelTranslation):
+    return parallel_text.translate(page_info(pid, body.page), body.block_index)
+
+
 @app.get('/api/papers/{pid}/translations.md')
 def translation_export(pid: str):
     value = paper(pid)
@@ -618,9 +640,21 @@ def graph():
     return research.citation_graph()
 
 
+class GapRequest(BaseModel):
+    paper_ids: list[str] = Field(default_factory=list, max_length=20)
+    judge: bool = False
+    check_latest: bool = False
+
+
+@app.post('/api/research/gaps')
+def research_gaps(body: GapRequest):
+    return research.future_work_report(body.paper_ids, judge=body.judge,
+                                       max_items=12, discover_latest=body.check_latest)
+
+
 class Writing(BaseModel):
     kind: Literal['outline', 'survey', 'mermaid'] = 'outline'
-    idea: str = Field(default='', max_length=5000)
+    idea: str = Field(default='', max_length=12000)
     paper_ids: list[str] = Field(default_factory=list, max_length=20)
     check_latest: bool = False
 

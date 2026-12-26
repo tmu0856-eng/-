@@ -54,6 +54,10 @@ def init():
         CREATE TABLE IF NOT EXISTS translations (
           paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
           page INTEGER, model TEXT, content TEXT, PRIMARY KEY(paper_id,page,model));
+        CREATE TABLE IF NOT EXISTS block_translations (
+          paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
+          page INTEGER, identity TEXT, idx INTEGER, content TEXT NOT NULL,
+          PRIMARY KEY(paper_id,page,identity,idx));
         CREATE TABLE IF NOT EXISTS visual_pages (
           paper_id TEXT REFERENCES papers(id) ON DELETE CASCADE,
           page INTEGER, model TEXT, content TEXT, PRIMARY KEY(paper_id,page,model));

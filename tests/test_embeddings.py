@@ -114,6 +114,38 @@ def test_missing_local_files_are_explicit(tmp_path, monkeypatch):
         embeddings.space_id()
 
 
+@pytest.mark.parametrize('compatible', [True, False])
+def test_remote_query_can_only_reuse_verified_bge_space(tmp_path, monkeypatch, compatible):
+    monkeypatch.setattr(db, 'DATA', tmp_path)
+    db.init()
+    monkeypatch.setenv('EMBEDDING_MODEL', 'BAAI/bge-m3')
+    monkeypatch.setenv('EMBEDDING_REUSE_BGE_CACHE', '1')
+    monkeypatch.setenv('EMBEDDING_BASE_URL', 'https://encoder.example/v1')
+    monkeypatch.setenv('EMBEDDING_API_KEY', 'fixture')
+    space = 'BAAI/bge-m3@' + 'a'*40 + ':cls:l2:max512'
+    db.execute("INSERT INTO papers(id,title,status) VALUES('doc','Fixture','ready')")
+    vectors = np.eye(3, 1024, dtype='<f4')
+    for i in range(3):
+        db.execute('INSERT INTO chunks VALUES(?,?,?,?,?,?)',(str(i),'doc',1,str(i)+' example'*14,'[]',None))
+        db.execute('INSERT INTO chunk_vectors VALUES(?,?,?,?)',(str(i),space,1024,vectors[i].tobytes()))
+    requests = []
+    def api(texts):
+        requests.append(len(texts))
+        if len(texts)==1:
+            return [vectors[1].tolist()]
+        return (vectors if compatible else vectors[::-1]).tolist()
+    monkeypatch.setattr(llm,'remote_embed',api)
+    assert embeddings.status()['indexed_chunks']==0 and not requests
+    result,info = retrieval.retrieve('unrelated question')
+    if compatible:
+        assert result[0]['chunk_id']=='1' and requests == [3,1]
+        assert embeddings.status()['indexed_chunks']==3
+    else:
+        assert not result and '不兼容' in info['warning'] and requests == [3]
+    assert not embeddings.start_indexing()
+    assert db.one('SELECT COUNT(*) n FROM chunk_vectors WHERE space=?',(space,))['n']==3
+
+
 def test_status_reports_current_model_coverage(library, monkeypatch):
     add_vectors()
     response = library.get('/api/embeddings/status')

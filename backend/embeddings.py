@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -19,6 +20,47 @@ _THREAD = None
 _REQUESTED = False
 _STOP = threading.Event()
 _INDEX_ERROR = ''
+_PROBE_LOCK = threading.Lock()
+_VERIFIED = None
+
+
+def reuse_cache():
+    return provider() == 'api' and os.getenv('EMBEDDING_REUSE_BGE_CACHE') == '1'
+
+
+def cached_space(*, verify=False):
+    """仅显式启用时，用三个已有文本块验证远端编码与本地 BGE 缓存是否一致。"""
+    global _VERIFIED
+    model = os.getenv('EMBEDDING_MODEL', '').strip()
+    address = os.getenv('EMBEDDING_BASE_URL', '').strip()
+    if model.lower() not in ('baai/bge-m3', 'bge-m3') or not address or not os.getenv('EMBEDDING_API_KEY', '').strip():
+        raise llm.ModelError('复用 BGE-M3 缓存需要独立配置模型、向量接口和密钥。')
+    spaces = db.rows("SELECT DISTINCT space FROM chunk_vectors WHERE dimensions=1024 AND space LIKE 'BAAI/bge-m3@%'")
+    valid = [r['space'] for r in spaces if re.fullmatch(r'BAAI/bge-m3@[a-f0-9]{40}:cls:l2:max\d+', r['space'])]
+    if len(valid) != 1:
+        raise llm.ModelError('找不到唯一的 BGE-M3 缓存空间，未启用语义检索。')
+    key = (str(db.DATA), address, model, valid[0])
+    with _PROBE_LOCK:
+        if _VERIFIED == key:
+            return valid[0]
+        if not verify:
+            raise llm.ModelError('首次检索时将核验远程模型与已有向量是否兼容。')
+        samples = db.rows("""SELECT c.text,v.vector FROM chunk_vectors v JOIN chunks c ON c.id=v.chunk_id
+            JOIN papers p ON p.id=c.paper_id WHERE v.space=? AND v.dimensions=1024
+            AND p.status IN ('ready','partial') AND length(c.text) BETWEEN 80 AND 600
+            GROUP BY c.text ORDER BY c.text LIMIT 3""", (valid[0],))
+        if len(samples) < 3:
+            raise llm.ModelError('缺少可验证的参考文本块，保留词项检索。')
+        probes = encode([s['text'] for s in samples])
+        for sample, probe in zip(samples, probes):
+            if len(sample['vector']) != 4096 or len(probe) != 1024:
+                raise llm.ModelError('向量维度与已有缓存不匹配。')
+            cached = np.frombuffer(sample['vector'], dtype='<f4')
+            norm = np.linalg.norm(cached)
+            if not np.isfinite(norm) or norm == 0 or np.dot(cached, probe) / norm < .995:
+                raise llm.ModelError('远程向量与已有 BGE-M3 缓存不兼容，未混用不同模型的向量。')
+        _VERIFIED = key
+        return valid[0]
 
 
 def configured():
@@ -73,6 +115,8 @@ def space_id():
         return f'{model}@{revision}:cls:l2:max{max_length()}'
     if provider() != 'api':
         raise llm.ModelError('EMBEDDING_PROVIDER 仅支持 local 或 api。')
+    if reuse_cache():
+        return cached_space()
     address = os.getenv('EMBEDDING_BASE_URL') or os.getenv('LLM_BASE_URL', '')
     return 'api:' + hashlib.sha256((address + '\n' + model).encode()).hexdigest()
 
@@ -144,12 +188,14 @@ def status():
     return {'configured': configured(), 'provider': provider(), 'model': os.getenv('EMBEDDING_MODEL', ''),
             'dimensions': 1024 if provider() == 'local' else None, 'space': space,
             'indexed_chunks': indexed, 'total_chunks': total, 'pending_chunks': total-indexed,
-            'cached_chunks': cached,
+            'cached_chunks': cached, 'cache_only': reuse_cache(),
             'indexing': _THREAD is not None, 'runtime': dict(_RUNTIME), 'error': error}
 
 
 def index_pending(stop=None):
     """每批独立提交，重启后补建缺失或失效的向量。"""
+    if reuse_cache():
+        return
     space = space_id()
     if not space:
         return
@@ -197,7 +243,7 @@ def _worker():
 
 def start_indexing():
     global _THREAD, _REQUESTED, _INDEX_ERROR
-    if not configured():
+    if not configured() or reuse_cache():
         return False
     with _STATE_LOCK:
         _REQUESTED = True

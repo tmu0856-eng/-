@@ -73,10 +73,24 @@
       loading(false);
     }
   };
+  const quickBtn=document.querySelector('#quick-login-btn');
+  if(quickBtn){
+    quickBtn.onclick=async()=>{
+      if(busy)return;
+      loading(true);message('');
+      try{
+        await authRequest('/api/auth/quick-login',{method:'POST'});
+        label.textContent='登录成功，正在进入…';location.replace(destination());
+      }catch(error){
+        message(error.message,true);loading(false);
+      }
+    };
+  }
   // 已登录或本地未启用访问控制时直接进入工作台，避免重复登录。
   loading(true);label.textContent='正在连接…';
   authRequest('/api/auth/status').then(auth=>{
     if(!auth.enabled||auth.authenticated){location.replace(destination());return;}
+    if(quickBtn&&auth.quick_login)quickBtn.hidden=false;
     loading(false);
   }).catch(error=>{loading(false);message(error.message,true);});
 })();
