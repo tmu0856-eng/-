@@ -1,7 +1,7 @@
 {
   "date": "2026-11-15",
   "deployment": "server-docker-independent",
-  "url": "https://39.105.29.231",
+  "deployment_id": "2026-11-15",
   "profile": {
     "cpu": 2,
     "memory": "1 GiB",
@@ -14,7 +14,7 @@
     "reranker_enabled": false
   },
   "public_checks": {
-    "url": "https://39.105.29.231",
+    "deployment_id": "2026-11-15",
     "checks": [
       {
         "name": "anonymous_blocked",

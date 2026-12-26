@@ -34,6 +34,11 @@ def p(text,style='BodyCJK'):
     return Paragraph(escape(str(text)).replace('\n','<br/>'),styles[style])
 
 
+def links():
+    return Paragraph('<a color="#216454" href="https://39.97.43.76/">在线演示  https://39.97.43.76/</a>'
+                     '<br/><a color="#216454" href="https://github.com/tmu0856-eng/-">源码仓库  https://github.com/tmu0856-eng/-</a>',styles['BodyCJK'])
+
+
 def table(rows,widths):
     cells=[[p(cell,'SmallCJK') for cell in row] for row in rows]
     t=Table(cells,colWidths=widths,hAlign='LEFT')
@@ -93,32 +98,29 @@ def load_sections():
 def footer(c,doc):
     c.setStrokeColor(colors.HexColor('#D7E3DC'));c.line(52,46,A4[0]-52,46)
     c.setFillColor(GRAY);c.setFont('ReportCJK',8)
-    c.drawString(52,30,'RESEARCHDOCK / '+('技术说明' if SUBMISSION else '技术校核稿')+' / 2026-11-16')
+    c.drawString(52,30,'RESEARCHDOCK / '+('技术说明' if SUBMISSION else '技术校核稿')+' / 2026-12-27')
     c.drawRightString(A4[0]-52,30,f'{doc.page}')
 
 
 def main():
     OUT.parent.mkdir(parents=True,exist_ok=True)
     story=[Spacer(1,68),p('研舟\nResearchDock','CoverCJK'),p('基于大模型与 Agent 的科研辅助工作台','SubCJK'),Spacer(1,26),
-           p('技术说明' if SUBMISSION else '技术说明 · 提交前校核稿','HeadingCJK'),p('版本日期：2026 年 11 月 16 日'),Spacer(1,24),
-           table([['文献实测','真实流程','自动回归'],['40 份 / 2,010 页','云端 Docker / HTTPS','275 项通过']],[163,163,163]),Spacer(1,30),
+           p('技术说明' if SUBMISSION else '技术说明 · 提交前校核稿','HeadingCJK'),p('2026 年 12 月 27 日' if SUBMISSION else '2026 年 11 月 16 日'),Spacer(1,24),
+           table([['文献实测','真实流程','自动回归'],['40 份 / 2,010 页','云端 Docker / HTTPS','307 项通过' if SUBMISSION else '275 项通过']],[163,163,163]),Spacer(1,30),
            p('支持 PDF 上传、正文检索、论文问答、翻译、引用分析和 CSV 绘图。'),
-           p('公网评审入口：https://39.105.29.231\n源码仓库：https://github.com/tmu0856-eng/-','SmallCJK')]
+           links()]
     if SUBMISSION:
         story.extend([Spacer(1,24),table([['参赛姓名','学校'],['穆宣廷','太原科技大学']],[180,309])])
-    markdown=['# 研舟 ResearchDock 技术说明（提交前校核稿）','日期：2026-11-16','参赛信息和公网地址待最终登记。']
     for title,items in load_sections():
-        story.extend([PageBreak(),p(title,'HeadingCJK')]);markdown.extend(['','## '+title])
+        story.extend([PageBreak(),p(title,'HeadingCJK')])
         for kind,value in items:
             if kind=='diagram':
-                story.extend([Architecture(),Spacer(1,12)]);markdown.append('前端 → FastAPI/SSE → PDF/OCR、检索精排、MiMo → SQLite/本地模型/arXiv（详见 PDF 架构图）。')
+                story.extend([Architecture(),Spacer(1,12)])
             elif kind=='table':
                 widths=[110,175,204] if len(value[0])==3 else [489/len(value[0])]*len(value[0])
                 story.extend([table(value,widths),Spacer(1,16)])
-                markdown.extend(['| '+' | '.join(row)+' |' for row in value[:1]]+['| '+' | '.join(['---']*len(value[0]))+' |']+['| '+' | '.join(row)+' |' for row in value[1:]])
             else:
                 story.append(p(value,'SubCJK' if kind=='sub' else 'BodyCJK'))
-                markdown.extend(['',('### ' if kind=='sub' else '')+value])
         if SUBMISSION:
             examples={
                 '04':('formula-edit-saved.jpg','公式排版、原图对照与修改保存'),
@@ -136,7 +138,7 @@ def main():
                     ratio=min(489/w,245/h)
                     story.append(KeepTogether([Spacer(1,14),Image(str(path),width=w*ratio,height=h*ratio),Spacer(1,8),p(example[1],'SmallCJK')]))
     doc=SimpleDocTemplate(str(OUT),pagesize=A4,leftMargin=52,rightMargin=52,topMargin=52,bottomMargin=64,
-                          title='研舟 ResearchDock 技术说明'+('' if SUBMISSION else '（校核稿）'),author='ResearchDock',pageCompression=1)
+                          title='研舟 ResearchDock 技术说明'+('' if SUBMISSION else '（校核稿）'),author='穆宣廷',pageCompression=1)
     doc.build(story,onFirstPage=footer,onLaterPages=footer)
     print(str(OUT))
 
