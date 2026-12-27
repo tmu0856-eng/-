@@ -20,6 +20,7 @@ FEED = b'''<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
 def client(tmp_path,monkeypatch):
     monkeypatch.setattr(db,'DATA',tmp_path/'data')
     monkeypatch.setattr(research,'_wait_for_arxiv',lambda:None)
+    monkeypatch.setattr(research,'ARXIV_RETRY_AT',0.)
     research.CACHE.clear()
     with TestClient(app) as value:
         yield value
@@ -272,3 +273,156 @@ def test_full_title_includes_a_contiguous_phrase_and_escapes_punctuation():
 def test_invalid_search_mode_never_reaches_arxiv(client,monkeypatch,params):
     transport(monkeypatch,lambda r:pytest.fail('无效检索模式不能请求外部服务'))
     assert client.get('/api/discover',params={'query':'attention',**params}).status_code==422
+
+
+def test_id_variants_share_one_lookup_and_versions_are_strict(client, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request.url.params['id_list'])
+        return httpx.Response(200, content=FEED)
+    transport(monkeypatch, handler)
+    for query in ('arXiv:1706.03762v7', '1706.03762v7.pdf', 'https://arxiv.org/html/1706.03762v7#s1',
+                  'https://arxiv.org/pdf/1706.03762v7.pdf?download=1'):
+        item = research.arxiv_search(query)[0]
+        assert item['id'] == '1706.03762v7' and '编号匹配' in item['reason']
+    assert research.arxiv_search('1706.03762v1') == []
+    for query in ('doi:10.48550/arXiv.1706.03762', 'https://doi.org/10.48550/arXiv.1706.03762'):
+        assert research.arxiv_search(query)[0]['id'] == '1706.03762v7'
+    assert calls == ['1706.03762v7', '1706.03762v1', '1706.03762']
+
+
+def test_cvf_filename_and_link_find_truncated_title(client, monkeypatch):
+    stem = 'Kang_VGent_Visual_Grounding_via_Modular_Design_for_Disentangling_Reasoning_and_CVPR'
+    title = 'VGent Visual Grounding via Modular Design for Disentangling Reasoning'
+    feed = FEED.replace(b'1706.03762v7', b'2512.11099v1').replace(
+        b'Attention Is All You Need', b'VGent: Visual Grounding via Modular Design for Disentangling Reasoning and Prediction')
+    requests = []
+    def handler(request):
+        assert request.url.host == 'export.arxiv.org'
+        requests.append(request.url.params['search_query'])
+        return httpx.Response(200, content=feed)
+    transport(monkeypatch, handler)
+    for query in (stem, stem + '_2026_paper.pdf', 'https://openaccess.thecvf.com/content/CVPR2026/papers/'
+                  + stem + '_2026_paper.pdf#page=1', stem + '_2026_paper.html'):
+        item = client.get('/api/discover', params={'query':query}).json()[0]
+        assert item['id'] == '2512.11099v1' and item['retrieval']['query'] == title
+    assert len(requests) == 1 and title in requests[0] and 'Kang' not in requests[0] and 'CVPR' not in requests[0]
+
+
+@pytest.mark.parametrize('query', ['https://example.org/abs/1706.03762', 'https://openaccess.thecvf.com.example.org/Any_CVPR.pdf'])
+def test_unrelated_links_not_sent_to_search(client, monkeypatch, query):
+    transport(monkeypatch, lambda r:pytest.fail('不应请求外部服务'))
+    assert client.get('/api/discover', params={'query':query}).status_code == 422
+
+
+def test_exact_title_precedes_derivative_but_not_in_date_sort(client, monkeypatch):
+    extra = b'<entry><id>http://arxiv.org/abs/2301.00001</id><title>Is Attention Is All You Need Enough?</title></entry>'
+    transport(monkeypatch, lambda r:httpx.Response(200,content=FEED.replace(b'<entry>', extra+b'<entry>')))
+    result = research.arxiv_search('Attention_Is_All_You_Need.pdf', 1)
+    assert result[0]['id'] == '1706.03762v7' and '完整题名' in result[0]['reason']
+    assert research.arxiv_search('Attention Is All You Need', sort='newest')[0]['id'] == '2301.00001'
+    assert research.arxiv_query.title_priority('VGent', 'VGent: Visual Grounding') == 2
+
+
+def test_fallback_only_for_plain_queries(client, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request.url.params['search_query'])
+        return httpx.Response(200, content=FEED if len(calls)==2 else b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+    transport(monkeypatch, handler)
+    result = research.arxiv_search('models for visual grounding')
+    assert result[0]['fallback_terms'] == 'models visual grounding'
+    assert research.arxiv_search('"models for visual grounding"') == []
+    assert research.arxiv_search('ti:models AND ti:grounding') == []
+    assert len(calls) == 4
+
+
+def test_chinese_topic_and_explicit_keyword_assistance(client, monkeypatch):
+    assert research.arxiv_query.normalize('帮我搜一下关于检索增强生成的论文') == 'retrieval augmented generation'
+    def extract(prompt, text, json_mode, **kwargs):
+        assert json_mode and kwargs['disable_thinking']
+        return {'query':'visual grounding' if text == '视觉定位' else 'https://example.org'}
+    monkeypatch.setattr(research.llm, 'complete', extract)
+    assert client.post('/api/discover/keywords', json={'query':'视觉定位'}).json() == {'query':'visual grounding'}
+    assert client.post('/api/discover/keywords', json={'query':'测试'}).status_code == 503
+
+
+def registered(paper_id='2512.11099', title='VGent: Visual Grounding', version='1'):
+    return {'id':'10.48550/arxiv.' + paper_id, 'attributes': {
+        'url':'https://arxiv.org/abs/' + paper_id, 'titles':[{'title':title}], 'version':version,
+        'creators':[{'givenName':'Weitai', 'familyName':'Kang'}], 'publicationYear':2025}}
+
+
+def test_datacite_backup_keeps_origin_validates_records_and_respects_cooldown(client, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == 'export.arxiv.org':
+            return httpx.Response(429, headers={'Retry-After':'120'})
+        assert request.url.host == 'api.datacite.org'
+        if request.url.path.endswith('/dois'):
+            assert request.url.params['prefix'] == '10.48550'
+            assert request.url.params['query'] == 'titles.title:"vgent"'
+            bad = registered()
+            bad['attributes']['url'] = 'https://example.org/abs/2512.11099'
+            return httpx.Response(200, json={'data':[bad, {}, registered('2510.14032','Vgent: Graph'),
+                                                      registered(), registered()]})
+        return httpx.Response(200, json={'data':registered()})
+    transport(monkeypatch, handler)
+    response = client.get('/api/discover', params={'query':'VGent', 'backup':True})
+    assert response.status_code == 200
+    papers = response.json()
+    assert [item['id'] for item in papers] == ['2512.11099v1','2510.14032v1']
+    assert papers[0]['retrieval']['source'] == 'datacite'
+    assert papers[0]['authors'] == ['Weitai Kang'] and papers[0]['published'] == '2025'
+    assert research.arxiv_search('VGent', backup=True)[0]['retrieval']['cache_state'] == 'cached'
+    assert research.arxiv_search('2512.11099', backup=True)[0]['id'] == '2512.11099v1'
+    assert client.get('/api/discover', params={'query':'VGent'}).status_code == 503
+    assert calls == ['export.arxiv.org','api.datacite.org']
+
+
+def test_datacite_does_not_substitute_versions_or_change_advanced_search(client, monkeypatch):
+    hosts = []
+    def handler(request):
+        hosts.append(request.url.host)
+        if request.url.host == 'api.datacite.org':
+            return httpx.Response(200, json={'data':registered()})
+        return httpx.Response(200, content=b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+    transport(monkeypatch, handler)
+    assert research.arxiv_search('2512.11099v2', backup=True) == []
+    assert research.arxiv_search('ti:VGent', backup=True) == []
+    assert research.arxiv_search('VGent', sort='newest', backup=True) == []
+    assert hosts.count('api.datacite.org') == 1
+
+
+def test_cvf_backup_filters_similar_acronym_and_reuses_cache(client, monkeypatch):
+    calls = []
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == 'export.arxiv.org':
+            raise httpx.ReadTimeout('timeout', request=request)
+        assert request.url.params['query'] == 'titles.title:"vgent"'
+        return httpx.Response(200, json={'data':[registered('2510.14032','Vgent: Graph'),
+                          registered(title='VGent: Visual Grounding via Modular Design for Disentangling Reasoning and Prediction')]})
+    transport(monkeypatch, handler)
+    query = 'Kang_VGent_Visual_Grounding_via_Modular_Design_for_Disentangling_Reasoning_and_CVPR'
+    items = research.arxiv_search(query, backup=True)
+    assert [it['id'] for it in items] == ['2512.11099v1']
+    assert research.arxiv_search(items[0]['title'], 5, backup=True)[0]['retrieval']['cache_state'] == 'cached'
+    assert research.arxiv_search('2512.11099v1', 5, backup=True)[0]['retrieval']['cache_state'] == 'cached'
+    assert calls == ['export.arxiv.org', 'api.datacite.org']
+
+
+def test_cached_original_title_retains_timestamp_on_mixed_search(client, monkeypatch):
+    original = FEED.replace(b'Attention Is All You Need', b'ABCD: Example Title')
+    derivative = FEED.replace(b'Attention Is All You Need', b'Follow-up on ABCD').replace(b'1706.03762v7', b'2301.00002v1')
+    stamp = (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+    db.execute('INSERT INTO discovery_cache VALUES(?,?,?,?)', (
+        research._search_cache_key('ABCD: Example Title'),12,stamp,db.encode(research._parse_arxiv(original))))
+    transport(monkeypatch, lambda r:httpx.Response(200,content=derivative))
+    monkeypatch.setattr(research.datacite, 'search', lambda *a:[])
+    for _ in range(2):
+        records = research.arxiv_search('ABCD', backup=True)
+        assert [p['id'] for p in records] == ['1706.03762v7', '2301.00002v1']
+        assert records[0]['retrieval']['fetched_at'] == stamp and records[0]['cached_title']
+        assert records[1]['retrieval']['fetched_at'] != stamp

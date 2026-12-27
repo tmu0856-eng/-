@@ -1,12 +1,21 @@
 """服务端模型适配，未配置凭据时不生成虚构输出。"""
 import json
 import os
+from time import monotonic
 from urllib.parse import urlsplit
 import httpx
 
 
 class ModelError(Exception):
     pass
+
+
+class IncompleteOutput(ModelError):
+    """生成中断，允许在剩余时间内重新生成一次。"""
+
+
+class ToolPlanLimit(ModelError):
+    """本轮工具计划不完整或超出调用上限，不能执行其中的调用。"""
 
 
 def configured():
@@ -24,7 +33,7 @@ def tool_turn(messages, tools, timeout=90):
     payload = {'model': os.environ['LLM_MODEL'], 'messages': messages,
                'tools': tools, 'tool_choice': 'auto'}
     if urlsplit(os.environ['LLM_BASE_URL']).hostname == 'api.xiaomimimo.com':
-        payload['max_completion_tokens'] = 2048
+        payload['max_completion_tokens'] = min(_token_budget(), 4096)
         payload['thinking'] = {'type': 'disabled'}
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout, connect=min(15, timeout)), trust_env=False) as client:
@@ -32,14 +41,18 @@ def tool_turn(messages, tools, timeout=90):
                                    headers={'Authorization': 'Bearer ' + os.environ['LLM_API_KEY']}, json=payload)
             response.raise_for_status()
             choice = response.json()['choices'][0]
-        if choice.get('finish_reason') in ('length', 'content_filter', 'repetition_truncation'):
+        if choice.get('finish_reason') in ('length', 'repetition_truncation'):
+            raise ToolPlanLimit('本轮工具计划被截断。')
+        if choice.get('finish_reason') == 'content_filter':
             raise ModelError('工具规划输出未正常完成，已停止执行；可简化问题后重试。')
         message = choice['message']
         if not isinstance(message, dict):
             raise ValueError('Invalid assistant message')
         calls = message.get('tool_calls') or []
-        if not isinstance(calls, list) or len(calls) > 3:
-            raise ModelError('单轮工具调用超出上限（最多 3 个），已停止执行。')
+        if not isinstance(calls, list):
+            raise ValueError('Invalid tool calls')
+        if len(calls) > 3:
+            raise ToolPlanLimit('单轮工具调用超出上限（最多 3 个）。')
         seen = set()
         for call in calls:
             if (not isinstance(call, dict) or call.get('type') != 'function'
@@ -74,7 +87,7 @@ def _token_budget():
     return budget
 
 
-def complete(system, user, json_output=False, *, timeout=120):
+def complete(system, user, json_output=False, *, timeout=120, disable_thinking=False):
     if not configured():
         raise ModelError('尚未配置模型。请在 .env 设置 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL，然后重启服务。')
     payload = {
@@ -85,6 +98,8 @@ def complete(system, user, json_output=False, *, timeout=120):
     # 其他兼容服务仍使用通用请求格式。
     if urlsplit(os.environ['LLM_BASE_URL']).hostname == 'api.xiaomimimo.com':
         payload['max_completion_tokens'] = _token_budget()
+        if disable_thinking:
+            payload['thinking'] = {'type': 'disabled'}
         if json_output:
             payload['response_format'] = {'type': 'json_object'}
     if json_output:
@@ -96,8 +111,8 @@ def complete(system, user, json_output=False, *, timeout=120):
                                    headers={'Authorization': 'Bearer ' + os.environ['LLM_API_KEY']}, json=payload)
             response.raise_for_status()
             choice = response.json()['choices'][0]
-            if choice.get('finish_reason') == 'length':
-                raise ModelError('模型输出因 Token 额度被截断，未展示不完整回答；可缩短输入或调整 LLM_MAX_COMPLETION_TOKENS。')
+            if choice.get('finish_reason') in ('length', 'repetition_truncation'):
+                raise IncompleteOutput('模型输出被截断，请缩小处理范围后重试。')
             content = choice['message']['content']
         if not isinstance(content, str) or not content.strip():
             raise ModelError('模型返回了空内容。')
@@ -129,26 +144,46 @@ def complete_stream(system, user, *, timeout=120, json_output=False):
         payload['response_format'] = {'type': 'json_object'}
     if urlsplit(os.environ['LLM_BASE_URL']).hostname == 'api.xiaomimimo.com':
         payload['max_completion_tokens'] = _token_budget()
+        if json_output:
+            payload['thinking'] = {'type': 'disabled'}
+    deadline = monotonic() + timeout
+    finished = False
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout, connect=min(15, timeout)), trust_env=False) as client:
             with client.stream('POST', endpoint(os.environ['LLM_BASE_URL'], 'chat/completions'),
                                headers={'Authorization': 'Bearer ' + os.environ['LLM_API_KEY']}, json=payload) as response:
                 response.raise_for_status()
                 for line in response.iter_lines():
+                    if monotonic() > deadline:
+                        raise IncompleteOutput('回答生成超时。')
                     if not line.startswith('data:'):
                         continue
                     data = line[5:].strip()
                     if data == '[DONE]':
+                        finished = True
                         break
+                    if not data:
+                        continue
                     chunk = json.loads(data)
+                    if chunk.get('error'):
+                        raise ModelError('模型服务返回错误，请稍后重试。')
                     choice = (chunk.get('choices') or [{}])[0]
+                    reason = choice.get('finish_reason')
+                    if reason in ('length', 'repetition_truncation'):
+                        raise IncompleteOutput('模型输出被截断。')
+                    if reason == 'content_filter':
+                        raise ModelError('模型未能提供此回答。')
+                    if reason == 'stop':
+                        finished = True
                     content = (choice.get('delta') or {}).get('content')
                     if isinstance(content, str) and content:
                         yield content
-                    if choice.get('finish_reason') == 'length':
-                        raise ModelError('模型输出因 Token 额度被截断，未展示不完整回答；可缩短输入或调整 LLM_MAX_COMPLETION_TOKENS。')
+                if not finished:
+                    raise IncompleteOutput('回答连接提前结束。')
     except ModelError:
         raise
+    except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+        raise IncompleteOutput('回答连接中断。') from exc
     except httpx.HTTPStatusError as exc:
         raise ModelError(f'模型服务请求失败（HTTP {exc.response.status_code}），请检查模型名、接口地址与额度。') from exc
     except (httpx.HTTPError, KeyError, ValueError, IndexError, TypeError) as exc:

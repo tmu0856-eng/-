@@ -10,11 +10,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
-from . import charts, db, documents, llm, research, retrieval, visual
+from . import arxiv_query, charts, db, documents, llm, research, retrieval, visual
 
 MAX_ROUNDS = 4
 MAX_CALLS = 8
 MAX_SOURCES = 24
+MAX_DISCOVERY_QUERIES = 2
 DEADLINE_SECONDS = 180
 
 
@@ -174,6 +175,7 @@ class Session:
         self.scope = {p['id'] for p in self.papers}
         self.external = external
         self.explicit_scope = bool(ids)
+        self.discovery_queries = set()
         self.sources, self.seen, self.discoveries, self.charts, self.tables, self.visuals = {}, set(), {}, [], [], []
 
     def remember(self, values):
@@ -369,14 +371,21 @@ class Session:
                 return {'error': str(exc)}, clean, f'绘图参数未通过校验：{exc}', 'rejected'
             self.charts.append({**chart, 'row_sources': refs, 'labels': args.labels})
             return {'chart_id': chart['id'], 'image': chart['image'], 'caption': chart['caption']}, clean, f'已生成 {args.kind} 对比图表（{len(args.labels)} 组数据）', 'done'
+        query_key = ' '.join(args.query.casefold().split())
+        if query_key in self.discovery_queries or len(self.discovery_queries) >= MAX_DISCOVERY_QUERIES:
+            return {'note': '请使用已有检索结果，继续核读原文。'}, clean, '已停止重复联网检索', 'skipped'
+        self.discovery_queries.add(query_key)
         try:
-            values = research.arxiv_search(args.query, 5)
+            values = research.arxiv_search(args.query, 5, backup=True)
+        except ValueError as exc:
+            return {'error': str(exc)}, clean, str(exc), 'rejected'
         except research.DiscoveryError as exc:
             return {'error': str(exc), 'code': exc.code}, clean, str(exc), 'failed'
         result = [{'arxiv_id': p['id'], **{k: p.get(k) for k in ('title', 'authors', 'summary', 'url', 'retrieval')}} for p in values]
         for item in result:
             self.discoveries[item['arxiv_id']] = item
-        return {'papers': result, 'note': '仅供发现，不可作为原文证据引用。'}, clean, f'arXiv 返回 {len(result)} 篇论文元信息', 'done'
+        titles = [{'arxiv_id': p['arxiv_id'], 'title': p['title']} for p in result]
+        return {'papers': titles, 'note': '仅供发现，不可作为原文证据引用。'}, clean, f'arXiv 返回 {len(result)} 篇论文元信息', 'done'
 
 
 PLAN_SYSTEM = '''你是规划智能体（Planner），只拆解检索计划，不回答研究问题。
@@ -390,7 +399,7 @@ def plan_queries(question, papers, *, timeout=45):
     """规划智能体：返回校验后的子查询；失败返回 None，由核读智能体按原问题执行。"""
     payload = db.encode({'question': question, 'papers': [{'id': p['id'], 'title': p['title']} for p in papers[:40]]})
     try:
-        value = llm.complete(PLAN_SYSTEM, payload, True, timeout=timeout)
+        value = llm.complete(PLAN_SYSTEM, payload, True, timeout=timeout, disable_thinking=True)
     except (llm.ModelError, KeyError, ValueError, TypeError):
         return None
     sub_queries = value.get('sub_queries') if isinstance(value, dict) else None
@@ -422,7 +431,9 @@ SYSTEM = '''你是一个有边界的全流程科研助手 Agent，使用原生�
 - 实验指标对比可视化：先核对原文数值，再调用 generate_chart
 多篇对比时分别搜索每篇，不能仅搜索第一篇。找不到依据时最多换一次关键词，不得编造结论。
 每轮最多 3 个调用，总计最多 8 个，最多 4 轮。不要重复同一参数。只能访问用户允许的论文范围。
-外部发现信息只用于推荐导入，不可替代原文支持事实。不得调用 shell、写文件、下载、导入或删除工具。
+开放 search_arxiv 且用户要求联网、找相关论文或后续工作时，使用准确英文关键词或论文编号检索一次，必要时再补查一次。
+联网结果由界面单独展示链接，不要反复查找。原文问题优先检索本地证据，外部发现信息不可替代原文支持事实。
+不得调用 shell、写文件、下载、导入或删除工具。
 证据与产出齐备后直接回复“证据收集完成”；不输出答案草稿或私有思维过程。最终回答将由独立的综合智能体做引用校验后产生。'''
 
 
@@ -438,6 +449,20 @@ def run(question, ids=None, external=False):
         trace.append(entry)
         return {'event': 'step', 'data': entry}
 
+    lookup = arxiv_query.lookup_request(question) if external else None
+    if lookup:
+        yield step('tool_start', '正在核对论文题名和编号', 'running')
+        output, args, note, status = session.execute('search_arxiv', db.encode({'query': lookup}))
+        yield step('search_arxiv', note, status, arguments=args)
+        papers = list(session.discoveries.values())
+        answer = output.get('error') or '没有找到对应的论文，请检查文件名或论文编号。'
+        if papers:
+            answer = f"检索到《{papers[0]['title']}》（arXiv {papers[0]['arxiv_id']}），点击下方题名可查看原文。"
+        yield {'event':'result', 'data':{'mode':'discovery' if papers else 'insufficient',
+               'answer':answer, 'trace':trace, 'sources':[], 'execution':'agent', 'tool_calls':1,
+               'discoveries':papers, 'charts':[], 'tables':[], 'visuals':[], 'bounded':False,
+               'elapsed_ms':round((perf_counter()-clock_start)*1000)}}
+        return
     if not session.papers or not llm.configured():
         yield step('local_retrieval', '当前使用本地证据检索')
         result = None
@@ -466,7 +491,17 @@ def run(question, ids=None, external=False):
             bounded = True
             break
         yield step('planning', f'第 {round_no} 轮：正在选择工具', status='running', round=round_no, role='核读')
-        message = llm.tool_turn(messages, tool_schemas(external), timeout=min(60, remaining - 25))
+        allow_search = external and len(session.discovery_queries) < MAX_DISCOVERY_QUERIES
+        try:
+            message = llm.tool_turn(messages, tool_schemas(allow_search), timeout=min(60, remaining - 25))
+        except llm.ToolPlanLimit:
+            yield step('planning', '本轮工具计划超出限制，已跳过该轮调用。', 'limited', role='核读')
+            if not session.sources and not session.discoveries:
+                count += 1
+                _, args, note, state = session.execute('search_evidence', db.encode({'query': question[:600]}))
+                yield step('search_evidence', note, state, arguments=args, role='核读')
+            bounded = True
+            break
         calls = message.get('tool_calls', [])
         if not calls:
             break
@@ -503,6 +538,8 @@ def run(question, ids=None, external=False):
                 for event in retrieval.generate_answer_stream(question, evidence, trace, timeout=min(120, remaining)):
                     if event['event'] == 'result':
                         result = event['data']
+                    elif event['event'] == 'step':
+                        yield event
                     elif event['event'] == 'claim':
                         # 拦截引用编号正确、但被引用文本里根本不存在的实验小数。
                         claim = event['data']
@@ -541,7 +578,10 @@ def run(question, ids=None, external=False):
     if failure:
         raise failure
     if result is None or (result['mode'] == 'generated' and not result['sources']):
-        result = {'mode': 'insufficient', 'answer': '当前原文证据不足以确定答案，请调整关键词或选择相关论文。', 'sources': [], 'trace': trace}
+        answer = '当前原文证据不足以确定答案，请调整关键词或选择相关论文。'
+        if session.discoveries:
+            answer = f'找到 {min(len(session.discoveries), 10)} 篇 arXiv 论文，见下方链接。库内原文不足以核实结论，可导入相关 PDF 后继续提问。'
+        result = {'mode': 'insufficient', 'answer': answer, 'sources': [], 'trace': trace}
     # 表格、图表的出处即使未被最终段落提及，也应可以独立回查。
     used = {ref['source_id'] for item in session.tables[:4] + session.charts[:4] for ref in item['row_sources']}
     used.update(s['source_id'] for s in result['sources'])

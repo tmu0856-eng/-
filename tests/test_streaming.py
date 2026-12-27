@@ -168,10 +168,63 @@ def test_complete_stream_rejects_truncation(monkeypatch, mimo_env):
 
 def test_complete_stream_json_mode(monkeypatch, mimo_env):
     def handler(request):
-        assert json.loads(request.content)['response_format'] == {'type': 'json_object'}
+        payload = json.loads(request.content)
+        assert payload['response_format'] == {'type': 'json_object'}
+        assert payload['thinking'] == {'type': 'disabled'}
         return httpx.Response(200, content=b'data: [DONE]\n\n')
     mock_transport(monkeypatch, handler)
     assert list(llm.complete_stream('return JSON', 'user', json_output=True)) == []
+
+
+@pytest.mark.parametrize('reason', ['length', 'repetition_truncation', None])
+def test_incomplete_stream_restarts_once_without_mixing_drafts(monkeypatch, mimo_env, reason):
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        first = len(requests) == 1
+        text = '临时草稿' if first else '使用 Adam。'
+        body = json.dumps({'claims': [{'text': text, 'source_ids': ['S1']}]})
+        choices = [{'delta': {'content': body}}, {'delta': {}, 'finish_reason': reason if first else 'stop'}]
+        return httpx.Response(200, text=''.join('data: '+json.dumps({'choices': [c]})+'\n\n' for c in choices))
+
+    mock_transport(monkeypatch, handler)
+    events = list(retrieval.generate_answer_stream('optimizer?', EVIDENCE, []))
+    assert len(requests) == 2
+    assert '1–3' in requests[1]['messages'][0]['content']
+    assert requests[0]['messages'][1] == requests[1]['messages'][1]
+    assert requests[1]['max_completion_tokens'] == requests[0]['max_completion_tokens'] == 4096
+    assert [e['event'] for e in events] == ['claim', 'step', 'claim', 'result']
+    assert events[1]['data']['tool'] == 'retry_synthesis'
+    result = events[-1]['data']
+    assert result['answer'] == '使用 Adam。 [S1]'
+    assert result['sources'] == EVIDENCE
+
+
+def test_retry_still_rejects_fake_source(monkeypatch):
+    def stream(*a, **kw):
+        if not calls:
+            calls.append(1)
+            raise llm.IncompleteOutput('中断')
+        yield '错误引用 ||| S99'
+
+    calls = []
+    monkeypatch.setattr(llm, 'complete_stream', stream)
+    with pytest.raises(retrieval.CitationError):
+        retrieval.generate_answer('optimizer?', EVIDENCE, [])
+
+
+def test_insufficient_time_returns_sources_without_new_request(monkeypatch):
+    calls = []
+
+    def fail(*a, **kw):
+        calls.append(kw['timeout'])
+        raise llm.IncompleteOutput('超时')
+
+    monkeypatch.setattr(llm, 'complete_stream', fail)
+    result = retrieval.generate_answer('optimizer?', EVIDENCE, [], timeout=6)
+    assert len(calls) == 1
+    assert result['mode'] == 'evidence_only' and result['sources'] == EVIDENCE
 
 
 def test_complete_stream_error_does_not_echo_credentials(monkeypatch, mimo_env):

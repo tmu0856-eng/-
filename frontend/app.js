@@ -16,7 +16,7 @@ const icons = {
 };
 const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.pages}</svg>`;
 const views = [{id:'library',name:'文献库',en:'LIBRARY'}, {id:'ask',name:'证据问答',en:'PAPER Q&A'}, {id:'reader',name:'对照阅读',en:'READER'}, {id:'discover',name:'发现与追踪',en:'ARXIV SEARCH'}, {id:'graph',name:'引用图谱',en:'CITATION GRAPH'}, {id:'writing',name:'写作与绘图',en:'WRITING & CHARTS'}];
-const state = {view:'library',papers:[],status:{},filter:'all',search:'',selected:new Set(),chat:[],askBusy:false,agentEnabled:true,agentExternal:false,reader:null,page:1,highlight:null,translated:false,sync:true,writingKind:'outline',writingOutput:'',writingIdea:'',writingSourceHint:'',discoverResults:[],discoverQuery:'',discoverSort:'relevance',discoverField:'all',discoverHasSearched:false,discoverBusy:false,discoverError:null,graphScale:1,graphLayout:'auto'};
+const state = {view:'library',papers:[],status:{},filter:'all',search:'',selected:new Set(),chat:[],askBusy:false,agentEnabled:true,agentExternal:false,reader:null,page:1,highlight:null,translated:false,sync:true,writingKind:'outline',writingOutput:'',writingIdea:'',writingSourceHint:'',discoverResults:[],discoverQuery:'',discoverSort:'relevance',discoverField:'all',discoverBackup:true,discoverHasSearched:false,discoverBusy:false,discoverError:null,graphScale:1,graphLayout:'auto'};
 let renderVersion = 0, toastTimer;
 
 async function api(url, options={}) {
@@ -92,7 +92,7 @@ async function uploadFiles(files) { if(!files.length)return;toast('正在导入�
 function scopeHTML(){return `<div class="panel scope-panel"><h3>文献范围 <span class="muted">${readyPapers().length} 篇</span></h3><button class="btn small" data-action="scope-all">${state.selected.size?'取消选择':'选择全部'}</button><div>${readyPapers().map(p=>`<label class="scope-item"><input type="checkbox" data-scope="${p.id}" ${state.selected.has(p.id)?'checked':''}><span>${esc(p.title)}<small>${p.version?`v${p.version} · `:''}${p.page_count} 页 · ${p.status==='partial'?'含未解析页面':'已解析'}</small></span></label>`).join('')||'<p class="muted">先在文献库导入一篇论文。</p>'}</div><p class="muted">不勾选时检索全部已解析论文。比较多篇论文时请明确勾选范围。</p></div>`;}
 function renderAsk(){
   $('#main').innerHTML=heading(views[1],'选择论文后提问，点击引用查看原文。')+`<div class="split">${scopeHTML()}<div><div class="notice ${state.status.llm_configured?'info':''}" style="margin-bottom:15px">${state.status.llm_configured?'回答附原文来源，请核对引用内容。':'未配置回答模型，当前仅检索原文。'}</div><section class="panel chat-panel"><div class="chat-history" id="chat-history"></div><form class="chat-compose" id="ask-form"><label class="sr-only" for="question">研究问题</label><textarea id="question" placeholder="提一个具体问题，例如：这篇论文使用了什么优化器与学习率？" maxlength="2000" required></textarea><div class="compose-foot"><span>Enter 发送 · Shift + Enter 换行 · 回答附原文证据</span><button class="btn primary" id="send-question" type="submit">检索与回答 ↑</button></div></form></section></div></div>`;
-  $('#ask-form').insertAdjacentHTML('beforebegin',`<div class="agent-options"><label><input id="agent-enabled" type="checkbox" ${state.agentEnabled?'checked':''}> 自主工具调用</label><label><input id="agent-external" type="checkbox" ${state.agentExternal?'checked':''} ${state.agentEnabled?'':'disabled'}> 允许 arXiv 发现</label><small>最多 4 轮 / 8 次调用 · 联网结果用于查找论文</small></div>`);
+  $('#ask-form').insertAdjacentHTML('beforebegin',`<div class="agent-options"><label><input id="agent-enabled" type="checkbox" ${state.agentEnabled?'checked':''}> 自主工具调用</label><label><input id="agent-external" type="checkbox" ${state.agentExternal?'checked':''} ${state.agentEnabled?'':'disabled'}> 联网查论文（arXiv / DataCite）</label><small>最多 4 轮 / 8 次调用 · 联网结果用于查找论文</small></div>`);
   $('#agent-enabled').onchange=e=>{state.agentEnabled=e.target.checked;$('#agent-external').disabled=!state.agentEnabled;};
   $('#agent-external').onchange=e=>state.agentExternal=e.target.checked;
   $('#send-question').disabled=state.askBusy;
@@ -105,7 +105,8 @@ const TOOL_LABELS = {
   inspect_page_visual:'页面公式与表格精读', build_comparison_table:'生成结构化对比表',
   generate_chart:'生成数据对比图', search_arxiv:'联网检索 arXiv',
   replan:'重新规划', retry_search:'补查原文', recheck:'复核证据', validate_citations:'核对出处',
-  synthesis:'综合回答与引用校验', budget:'执行预算控制', local_retrieval:'本地证据检索'
+  synthesis:'综合回答与引用校验', retry_synthesis:'精简重试', evidence_only:'保留原文',
+  budget:'执行预算控制', local_retrieval:'本地证据检索'
 };
 function formatElapsed(ms){
   if(ms==null||Number.isNaN(Number(ms)))return '';
@@ -185,7 +186,7 @@ function renderChat(){
     if(m.result)return esc(m.text);
     return streaming?streamHTML(m)+`<div class="error-box">${esc(m.text)}</div>`:esc(m.text);
   };
-  target.innerHTML=state.chat.length?state.chat.map((m,i)=>m.role==='user'?`<div class="message user">${esc(m.text)}</div>`:`<div class="message"><div class="message-label">研舟 / ${m.pending?((m.claims&&m.claims.length)||m.preview?'正在生成并核对':'正在执行'):m.result?.mode==='clarification'?'需要澄清':m.result?.execution==='agent'?'AGENT · 跨模块证据回答':m.result?.mode==='generated'?'证据回答':'原文检索'}</div><div class="message-body">${body(m)}</div>${executionHTML(m)}${m.result?`${agentTablesHTML(m.result.tables,i)}${agentVisualsHTML(m.result.visuals,i)}${agentChartsHTML(m.result.charts,i)}<div class="source-grid">${m.result.sources.map((s,j)=>`<button class="source-card" data-action="source" data-message="${i}" data-source="${j}"><strong>[${esc(s.source_id)}] ${sourceTitle(s)} ↗</strong><p>${esc(s.text)}</p></button>`).join('')}</div>${m.result.discoveries?.length?`<div class="agent-discoveries"><strong>可继续阅读的论文</strong><p class="muted">以下为 arXiv 元信息，未作为上方事实结论的原文证据。</p>${m.result.discoveries.map(p=>`<p><a href="https://arxiv.org/abs/${encodeURIComponent(p.arxiv_id)}" target="_blank" rel="noopener">${esc(p.title)} ↗</a><small>${esc(p.retrieval?.cache_state==='stale'?'缓存结果 · ':'')}${esc(p.retrieval?.fetched_at||'')}</small></p>`).join('')}</div>`:''}${m.result.mode!=='clarification'?`<div class="qa-handoff"><span class="muted">延续到写作工作台：</span><button class="btn small ghost" data-action="qa-to-writing" data-message="${i}" data-kind="outline">生成论文框架 ↗</button><button class="btn small ghost" data-action="qa-to-writing" data-message="${i}" data-kind="survey">整理文献综述 ↗</button><button class="btn small ghost" data-action="qa-to-writing" data-message="${i}" data-kind="mermaid">绘制架构图 ↗</button></div>`:''}`:''}</div>`).join(''):`<div class="chat-empty"><div class="ai-icon">✳</div><h2>你的下一个科研任务是什么？</h2><p>选择论文并提问，Agent 可自主编排检索、版本对比、引用图谱、公式精读、对比矩阵与数据绘图。</p><div class="suggestions">${['对比 Attention v1 和 v7 的核心改动，给出原文依据','库里哪些论文被引最多？请梳理核心引用脉络','精读 Attention 第 4 页的注意力公式并解释其含义','对比库内核心论文的训练硬件与参数，生成对比表和柱状图'].map(t=>`<button class="suggestion" data-action="suggest" data-text="${esc(t)}">${t}</button>`).join('')}</div></div>`;
+  target.innerHTML=state.chat.length?state.chat.map((m,i)=>m.role==='user'?`<div class="message user">${esc(m.text)}</div>`:`<div class="message"><div class="message-label">研舟 / ${m.pending?((m.claims&&m.claims.length)||m.preview?'正在生成并核对':'正在执行'):m.result?.mode==='clarification'?'需要澄清':m.result?.mode==='evidence_only'?'原文检索':m.result?.discoveries?.length&&['discovery','insufficient'].includes(m.result.mode)?'论文发现':m.result?.execution==='agent'?'AGENT · 跨模块证据回答':m.result?.mode==='generated'?'证据回答':'原文检索'}</div><div class="message-body">${body(m)}</div>${executionHTML(m)}${m.result?`${agentTablesHTML(m.result.tables,i)}${agentVisualsHTML(m.result.visuals,i)}${agentChartsHTML(m.result.charts,i)}<div class="source-grid">${m.result.sources.map((s,j)=>`<button class="source-card" data-action="source" data-message="${i}" data-source="${j}"><strong>[${esc(s.source_id)}] ${sourceTitle(s)} ↗</strong><p>${esc(s.text)}</p></button>`).join('')}</div>${m.result.discoveries?.length?`<div class="agent-discoveries"><strong>可继续阅读的论文</strong><p class="muted">以下为 arXiv 元信息，未作为上方事实结论的原文证据。</p>${m.result.discoveries.map(p=>`<p><a href="https://arxiv.org/abs/${encodeURIComponent(p.arxiv_id)}" target="_blank" rel="noopener">${esc(p.title)} ↗</a><small>${p.retrieval?.source==='datacite'?'DataCite · ':''}${esc(p.retrieval?.cache_state==='stale'?'缓存结果 · ':'')}${esc(p.retrieval?.fetched_at||'')}</small></p>`).join('')}</div>`:''}${m.result.mode!=='clarification'?`<div class="qa-handoff"><span class="muted">延续到写作工作台：</span><button class="btn small ghost" data-action="qa-to-writing" data-message="${i}" data-kind="outline">生成论文框架 ↗</button><button class="btn small ghost" data-action="qa-to-writing" data-message="${i}" data-kind="survey">整理文献综述 ↗</button><button class="btn small ghost" data-action="qa-to-writing" data-message="${i}" data-kind="mermaid">绘制架构图 ↗</button></div>`:''}`:''}</div>`).join(''):`<div class="chat-empty"><div class="ai-icon">✳</div><h2>你的下一个科研任务是什么？</h2><p>选择论文并提问，Agent 可自主编排检索、版本对比、引用图谱、公式精读、对比矩阵与数据绘图。</p><div class="suggestions">${['对比 Attention v1 和 v7 的核心改动，给出原文依据','库里哪些论文被引最多？请梳理核心引用脉络','精读 Attention 第 4 页的注意力公式并解释其含义','对比库内核心论文的训练硬件与参数，生成对比表和柱状图'].map(t=>`<button class="suggestion" data-action="suggest" data-text="${esc(t)}">${t}</button>`).join('')}</div></div>`;
   for(const el of target.querySelectorAll('[data-agent-math]')){
     if(typeof renderFormulaMath==='function')renderFormulaMath(el.dataset.latex||'',el);
     else el.textContent=el.dataset.latex||'';
@@ -206,11 +207,17 @@ async function sendQuestion(){
     reader=response.body.getReader();const decoder=new TextDecoder();let buffer='',gotResult=false;
     while(true){const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let split;
       while((split=buffer.indexOf('\n\n'))>=0){const raw=buffer.slice(0,split);buffer=buffer.slice(split+2);const event=raw.match(/event: (.*)/)?.[1];const data=JSON.parse(raw.match(/data: (.*)/)?.[1]||'{}');
-        if(event==='step'){if(data.tool==='replan'){message.claims=[];message.preview='';}message.text=data.message;message.steps.push(data);}
+        if(event==='step'){
+          if(data.tool==='replan'||data.tool==='retry_synthesis'){message.claims=[];message.preview='';}
+          message.text=data.message;message.steps.push(data);
+        }
         if(event==='token'){message.preview=data.text;}
         if(event==='claim'){message.claims.push(data);message.preview='';}
         if(event==='error')throw new Error(data.detail);
-        if(event==='result'){message.result=data;message.text=data.answer;message.pending=false;gotResult=true;}
+        if(event==='result'){
+          message.claims=[];message.preview='';message.result=data;message.text=data.answer;
+          message.pending=false;gotResult=true;
+        }
         renderChat();
       }
     }
@@ -279,33 +286,59 @@ async function showReferenceImport(){
 }
 
 async function renderDiscover(version=renderVersion){
-  $('#main').innerHTML=heading(views[3],'搜索 arXiv，下载论文或设置主题追踪。')+`<form class="discover-search" id="discover-form"><label class="sr-only" for="discover-query">论文检索关键词</label><input class="field" id="discover-query" value="${esc(state.discoverQuery)}" placeholder="输入论文题名、英文主题或 arXiv 编号" required minlength="2" maxlength="300"><button class="btn primary" id="discover-submit" ${state.discoverBusy?'disabled':''}>检索 arXiv ↗</button><button class="btn" type="button" data-action="watch-add">＋ 追踪主题</button></form><div class="discovery-filters"><label for="discover-sort">排序<select class="field" id="discover-sort" ${state.discoverBusy?'disabled':''}>${[['relevance','相关性优先'],['newest','最新发表'],['recommended','文献库推荐']].map(([v,t])=>`<option value="${v}" ${state.discoverSort===v?'selected':''}>${t}</option>`).join('')}</select></label><label for="discover-field">检索范围<select class="field" id="discover-field" ${state.discoverBusy?'disabled':''}><option value="all" ${state.discoverField==='all'?'selected':''}>全部字段</option><option value="title" ${state.discoverField==='title'?'selected':''}>仅搜标题</option></select></label><span>找指定论文：输入完整英文题名或 arXiv 编号；双引号可检索连续短语。</span></div><div class="notice info" style="margin-bottom:20px">默认按查询相关性排列；“文献库推荐”结合本地文献与反馈排序。主题追踪按最新发表刷新。</div><div class="results" id="discover-results" aria-live="polite"></div><section style="margin-top:28px"><div class="section-heading"><h2>我的追踪主题 <small>服务运行期间按计划刷新</small></h2></div><div id="watch-list"></div></section>`;
+  $('#main').innerHTML=heading(views[3],'搜索 arXiv，下载论文或设置主题追踪。')+`<form class="discover-search" id="discover-form"><label class="sr-only" for="discover-query">论文检索关键词</label><input class="field" id="discover-query" value="${esc(state.discoverQuery)}" placeholder="题名、文件名、关键词、arXiv 编号或链接" required minlength="2" maxlength="300"><button class="btn primary" id="discover-submit" ${state.discoverBusy?'disabled':''}>检索 arXiv ↗</button><button class="btn" type="button" data-action="watch-add">＋ 追踪主题</button></form><div class="discovery-filters"><label for="discover-sort">排序<select class="field" id="discover-sort" ${state.discoverBusy?'disabled':''}>${[['relevance','相关性优先'],['newest','最新发表'],['recommended','文献库推荐']].map(([v,t])=>`<option value="${v}" ${state.discoverSort===v?'selected':''}>${t}</option>`).join('')}</select></label><label for="discover-field">检索范围<select class="field" id="discover-field" ${state.discoverBusy?'disabled':''}><option value="all" ${state.discoverField==='all'?'selected':''}>全部字段</option><option value="title" ${state.discoverField==='title'?'selected':''}>仅搜标题</option></select></label><label title="相关性检索可用。仅用题名或编号查询已登记的 arXiv 论文"><input type="checkbox" id="discover-backup" ${state.discoverBackup?'checked':''} ${state.discoverBusy||state.discoverSort!=='relevance'?'disabled':''}>用 DataCite 补查题名和编号</label></div><div class="notice info" style="margin-bottom:20px">支持粘贴 CVPR 等会议论文文件名。常用中文主题自动转为英文。${state.status.llm_configured?`<button type="button" class="btn small ghost" id="discover-keywords" title="调用模型提取关键词，确认后再检索">提取英文关键词</button>`:''}</div><div class="results" id="discover-results" aria-live="polite"></div><section style="margin-top:28px"><div class="section-heading"><h2>我的追踪主题 <small>服务运行期间按计划刷新</small></h2></div><div id="watch-list"></div></section>`;
   $('#discover-form').onsubmit=e=>{e.preventDefault();searchDiscovery();};
-  for(const id of ['discover-sort','discover-field'])$('#'+id).onchange=()=>{
+  const keywords=$('#discover-keywords');
+  if(keywords)keywords.onclick=async()=>{
+    const input=$('#discover-query'),query=input.value.trim();
+    if(state.discoverBusy)return;
+    if(query.length<2){toast('请先输入要查找的研究主题');return;}
+    keywords.disabled=true;keywords.textContent='正在提取…';
+    try{
+      const result=await post('/api/discover/keywords',{query});
+      if(input.isConnected&&input.value.trim()===query&&!state.discoverBusy){
+        input.value=result.query;input.focus();input.select();
+        toast('已填入建议关键词，按 Enter 检索');
+      }
+    }catch(error){toast(error.message);}
+    finally{keywords.disabled=false;keywords.textContent='提取英文关键词';}
+  };
+  for(const id of ['discover-sort','discover-field','discover-backup'])$('#'+id).onchange=()=>{
     state.discoverSort=$('#discover-sort').value;state.discoverField=$('#discover-field').value;
+    state.discoverBackup=$('#discover-backup').checked;
+    $('#discover-backup').disabled=state.discoverSort!=='relevance';
     if(state.discoverHasSearched&&!state.discoverBusy)searchDiscovery();
   };
-  if(state.discoverBusy)$('#discover-results').innerHTML=loading('正在连接 arXiv；网络波动时会自动重试，请稍候…');else renderResults();
+  if(state.discoverBusy)$('#discover-results').innerHTML=loading('正在检索论文，请稍候…');else renderResults();
   await renderWatches();
 }
 async function searchDiscovery(){
   if(state.discoverBusy)return;
-  const query=($('#discover-query')?.value||state.discoverQuery).trim();
+  const query=($('#discover-query')?.value??state.discoverQuery).trim();
   if(query.length<2){toast('请输入至少两个字符的关键词或论文编号');return;}
   state.discoverQuery=query;state.discoverBusy=true;state.discoverHasSearched=true;state.discoverResults=[];state.discoverError=null;
   for(const id of ['discover-submit','discover-sort','discover-field'])if($('#'+id))$('#'+id).disabled=true;
-  if($('#discover-results'))$('#discover-results').innerHTML=loading('正在连接 arXiv；网络波动时会自动重试，请稍候…');
-  try{state.discoverResults=await api('/api/discover?'+new URLSearchParams({query,sort:state.discoverSort,field:state.discoverField}));renderResults();}
+  if($('#discover-backup'))$('#discover-backup').disabled=true;
+  if($('#discover-results'))$('#discover-results').innerHTML=loading('正在检索论文，请稍候…');
+  try{state.discoverResults=await api('/api/discover?'+new URLSearchParams({query,sort:state.discoverSort,field:state.discoverField,backup:state.discoverBackup&&state.discoverSort==='relevance'}));renderResults();}
   catch(error){state.discoverError=error.message;renderResults();}
-  finally{state.discoverBusy=false;for(const id of ['discover-submit','discover-sort','discover-field'])if($('#'+id))$('#'+id).disabled=false;}
+  finally{state.discoverBusy=false;if($('#discover-backup'))$('#discover-backup').disabled=state.discoverSort!=='relevance';for(const id of ['discover-submit','discover-sort','discover-field'])if($('#'+id))$('#'+id).disabled=false;}
 }
 function renderResults(){
   const target=$('#discover-results');if(!target)return;
   if(state.discoverError){const link='https://arxiv.org/search/?searchtype=all&query='+encodeURIComponent(state.discoverQuery);target.innerHTML=`<div class="error-box"><strong>arXiv 检索未完成</strong><p>${esc(state.discoverError)}</p><div class="btn-row"><button class="btn small" data-action="discover-retry">重试检索 ↻</button><a class="btn small" href="${esc(link)}" target="_blank" rel="noopener">打开 arXiv 官网 ↗</a><button class="btn small" data-action="upload">导入已下载 PDF</button></div></div>`;return;}
-  if(!state.discoverResults.length){target.innerHTML=state.discoverHasSearched?`<div class="panel empty-state"><h3>没有找到匹配的论文</h3><p>可以缩短英文关键词，输入完整论文题名，或直接使用 arXiv 编号。</p></div>`:'<div class="panel empty-state"><h3>检索 arXiv 论文</h3><p>输入英文关键词，或添加一个你想持续关注的主题。</p></div>';return;}
-  const meta=state.discoverResults[0].retrieval,stamp=meta?.fetched_at?new Date(meta.fetched_at).toLocaleString('zh-CN'):'';
-  const notice=meta?`<div class="notice ${meta.cache_state==='stale'?'':'info'}">${meta.cache_state==='stale'?'arXiv 暂时无法连接，以下为最近成功抓取的缓存，并非本次实时结果。':'结果来源：arXiv'+(meta.cache_state==='cached'?'（缓存）':'')}${meta.sort?' · '+esc({relevance:'相关性优先',newest:'最新发表',recommended:'文献库推荐'}[meta.sort])+' · '+(meta.field==='title'?'仅搜标题':'全部字段'):''} · 抓取时间 ${esc(stamp)} · ${state.discoverResults.length} 篇</div>`:'';
-  target.innerHTML=notice+state.discoverResults.map((p,i)=>`<article class="panel result-card"><div class="result-header"><div><h3><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)} ↗</a></h3><div class="result-meta">${esc(p.authors.slice(0,4).join(', '))} · ${esc(p.published.slice(0,10))} · ${esc(p.id)}</div></div><button class="btn small" data-action="import-arxiv" data-index="${i}">＋ 入库</button></div><p>${esc(p.summary)}</p><div class="result-bottom"><span class="result-reason">${esc(p.reason)}</span><div class="btn-row">${p.code_url?`<a class="btn small" href="${esc(p.code_url)}" target="_blank" rel="noopener">GitHub ↗</a>`:''}<button class="btn small ${p.feedback===1?'primary':''}" data-action="feedback" data-index="${i}" data-value="1" aria-label="推荐更多类似论文">＋ 有帮助</button><button class="btn small ${p.feedback===-1?'primary':''}" data-action="feedback" data-index="${i}" data-value="-1" aria-label="减少类似推荐">－</button></div></div></article>`).join('');
+  if(!state.discoverResults.length){
+    const link='https://arxiv.org/search/?searchtype=all&query='+encodeURIComponent(state.discoverQuery);
+    target.innerHTML=state.discoverHasSearched?`<div class="panel empty-state"><h3>没有找到匹配的论文</h3><p>试试简短英文关键词、论文编号或 arXiv 链接。仅搜标题时可切换为全部字段。</p><a class="btn small" href="${esc(link)}" target="_blank" rel="noopener">在 arXiv 官网核对 ↗</a></div>`:'<div class="panel empty-state"><h3>检索 arXiv 论文</h3><p>输入题名、主题或编号，或添加一个想持续关注的主题。</p></div>';
+    return;
+  }
+  const meta=(state.discoverResults.find(p=>!p.cached_title)||state.discoverResults[0]).retrieval,stamp=meta?.fetched_at?new Date(meta.fetched_at).toLocaleString('zh-CN'):'';
+  const catalogs=[...new Set(state.discoverResults.map(p=>p.retrieval?.source==='datacite'?'DataCite（arXiv 登记记录）':'arXiv'))].join(' / ');
+  const notice=meta?`<div class="notice ${meta.cache_state==='stale'?'':'info'}">${meta.cache_state==='stale'?'检索服务暂时无法连接，以下为近期缓存。来源：'+catalogs:'结果来源：'+catalogs+(meta.cache_state==='cached'?'（缓存）':'')}${meta.sort?' · '+esc({relevance:'相关性优先',newest:'最新发表',recommended:'文献库推荐'}[meta.sort])+' · '+(meta.field==='title'?'仅搜标题':'全部字段'):''} · 抓取时间 ${esc(stamp)} · ${state.discoverResults.length} 篇</div>`:'';
+  const fallback=state.discoverResults[0].fallback_terms;
+  const explanation=fallback?`原检索无匹配，已用「${esc(fallback)}」补查`:
+    meta?.query&&meta.query!==state.discoverQuery?`实际检索词为「${esc(meta.query)}」`:'';
+  target.innerHTML=notice+(explanation?`<p class="muted">${explanation}</p>`:'')+state.discoverResults.map((p,i)=>`<article class="panel result-card"><div class="result-header"><div><h3><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)} ↗</a></h3><div class="result-meta">${esc(p.authors.slice(0,4).join(', '))} · ${esc(p.published.slice(0,10))} · ${esc(p.id)}</div></div><button class="btn small" data-action="import-arxiv" data-index="${i}">＋ 入库</button></div><p>${esc(p.summary)}</p><div class="result-bottom"><span class="result-reason">${p.cached_title?'主标题缓存 · '+esc(new Date(p.retrieval.fetched_at).toLocaleString('zh-CN'))+' · ':''}${esc(p.reason)}</span><div class="btn-row">${p.code_url?`<a class="btn small" href="${esc(p.code_url)}" target="_blank" rel="noopener">GitHub ↗</a>`:''}<button class="btn small ${p.feedback===1?'primary':''}" data-action="feedback" data-index="${i}" data-value="1" aria-label="推荐更多类似论文">＋ 有帮助</button><button class="btn small ${p.feedback===-1?'primary':''}" data-action="feedback" data-index="${i}" data-value="-1" aria-label="减少类似推荐">－</button></div></div></article>`).join('');
 }
 async function renderWatches(){const target=$('#watch-list');if(!target)return;try{const watches=await api('/api/watches');if(!target.isConnected)return;target.innerHTML=watches.map(w=>`<div class="watch-item"><div><strong>${esc(w.query)}</strong><small>每 ${w.hours} 小时 · ${w.last_run?'最近刷新 '+new Date(w.last_run).toLocaleString('zh-CN'):'等待首次刷新'}${w.last_error?' · '+esc(w.last_error):''}</small></div><div class="btn-row"><button class="btn small" data-action="watch-refresh" data-id="${w.id}">立即刷新</button><button class="btn small" data-action="watch-results" data-id="${w.id}">查看结果</button><button class="btn small ghost" data-action="watch-delete" data-id="${w.id}">删除</button></div></div>`).join('')||'<p class="muted">还没有追踪主题。停止本地服务后不会继续抓取。</p>';}catch(error){fail(error,target);}}
 

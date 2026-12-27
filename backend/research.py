@@ -13,15 +13,16 @@ import networkx as nx
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-from . import db, documents, llm, metadata
+from . import arxiv_query, datacite, db, documents, llm, metadata
+from .arxiv_query import ARXIV_ID
 
 SEARCH_LOCK = threading.Lock()
 LAST_SEARCH = 0.
 CACHE = {}
-ARXIV_ID = re.compile(r'^(?:\d{4}\.\d{4,5}|[a-zA-Z][a-zA-Z.\-]*/\d{7})(?:v\d+)?$')
 FRESH_SECONDS = 300
 STALE_SECONDS = 24 * 3600
 ARXIV_ENDPOINTS = ('https://export.arxiv.org/api/query', 'https://arxiv.org/api/query')
+ARXIV_RETRY_AT = 0.
 
 
 class DiscoveryError(Exception):
@@ -39,13 +40,11 @@ def _wait_for_arxiv():
 
 
 def _query_params(query, count, sort='relevance', field='all'):
-    identifier = query
-    if query.startswith(('https://arxiv.org/abs/', 'https://export.arxiv.org/abs/')):
-        identifier = httpx.URL(query).path.removeprefix('/abs/')
-    if ARXIV_ID.fullmatch(identifier):
+    identifier = arxiv_query.identifier(query)
+    if identifier:
         return {'id_list':identifier, 'max_results':count}
     # 保留显式字段与布尔表达式；普通输入按词拆分，同时保留引号短语。
-    advanced = re.search(r'\b(?:ti|au|abs|all|cat|id|submittedDate|lastUpdatedDate):',query)
+    advanced = arxiv_query.ADVANCED.search(query)
     if advanced:
         expression=query
     else:
@@ -63,7 +62,7 @@ def _query_params(query, count, sort='relevance', field='all'):
 
 def _search_cache_key(query, sort='relevance', field='all'):
     # 查询策略纳入缓存键，旧版按日期抓取的结果不冒充相关性检索。
-    return 'arxiv-search-v3:'+json.dumps([query,sort,field],ensure_ascii=False,separators=(',',':'))
+    return 'arxiv-search-v4:'+json.dumps([query,sort,field],ensure_ascii=False,separators=(',',':'))
 
 
 def _parse_arxiv(content):
@@ -119,12 +118,57 @@ def _read_search_cache(query,count):
     return {**cached,'age':age}
 
 
-def _request_arxiv(query,count,sort='relevance',field='all'):
+def _cached_title(query, count):
+    """限于近期真实检索记录，跨输入形式复用，保留原始抓取时间。"""
+    key = arxiv_query.title_key(query)
+    if not key:
+        return None
+    paper_id = ARXIV_ID.fullmatch(query)
+    prefix = len(key.split()) >= 5
+    token = re.sub(r'v\d+$', '', query) if paper_id else max(key.split(), key=len)
+    rows = db.rows("""SELECT fetched_at, payload FROM discovery_cache
+                      WHERE instr(lower(payload), ?) > 0 AND query LIKE 'arxiv-search-v%'
+                      ORDER BY fetched_at DESC LIMIT 50""", (token.lower(),))
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        try:
+            age = (now-datetime.fromisoformat(row['fetched_at'])).total_seconds()
+            if not 0 <= age <= STALE_SECONDS:
+                continue
+            hits = []
+            for item in json.loads(row['payload']):
+                if not ARXIV_ID.fullmatch(item['id']) or not all(k in item for k in
+                        ('title','summary','authors','published','url','code_url')):
+                    continue
+                title = arxiv_query.title_key(item['title'])
+                if paper_id:
+                    match = item['id'] == query or re.sub(r'v\d+$', '', item['id']) == query
+                else:
+                    match = (key == title or (prefix and title.startswith(key + ' '))
+                             or item['title'].split(':', 1)[0].strip() == query)
+                if match:
+                    item.pop('fallback_terms', None)
+                    hits.append(item)
+            if hits:
+                hits.sort(key=lambda p: arxiv_query.title_rank(query, p['title']), reverse=True)
+                return {'results': hits[:count], 'age': age, 'fetched_at': row['fetched_at']}
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+            continue
+    return None
+
+
+def _request_arxiv(query,count,sort='relevance',field='all', *, backup=False):
+    global ARXIV_RETRY_AT
+    if time.monotonic() < ARXIV_RETRY_AT:
+        raise DiscoveryError('arXiv 正在限制请求频率，请稍后再试。', status_code=503,
+                             code='arxiv_rate_limited', retryable=False)
     params = _query_params(query,count,sort,field)
     last_status = None
-    # 最多尝试两次，均连接官方主机，不无限重试。
-    with httpx.Client(timeout=httpx.Timeout(12,connect=8),trust_env=False,follow_redirects=False) as client:
-        for endpoint in ARXIV_ENDPOINTS:
+    # 可查 DOI 时，超时后直接切换来源，避免等两个官方入口分别超时。
+    endpoints = ARXIV_ENDPOINTS[:1] if backup else ARXIV_ENDPOINTS
+    timeout = httpx.Timeout(7,connect=5) if backup else httpx.Timeout(12,connect=8)
+    with httpx.Client(timeout=timeout,trust_env=False,follow_redirects=False) as client:
+        for endpoint in endpoints:
             try:
                 url = httpx.URL(endpoint)
                 for redirect in range(4):
@@ -143,8 +187,12 @@ def _request_arxiv(query,count,sort='relevance',field='all'):
                         continue
                     last_status = response.status_code
                     if last_status==429:
+                        delay = response.headers.get('Retry-After', '')
+                        ARXIV_RETRY_AT = time.monotonic() + (int(delay) if re.fullmatch(r'\d{1,6}', delay) else 60)
                         raise DiscoveryError('arXiv 正在限制请求频率，请稍后再试，或打开官网搜索。',
                                              status_code=503,code='arxiv_rate_limited',retryable=False)
+                    if last_status == 404 and endpoint != ARXIV_ENDPOINTS[-1]:
+                        break
                     if last_status in (400,404,422):
                         raise DiscoveryError('arXiv 未接受检索条件，请检查关键词或论文编号。',
                                              status_code=422,code='arxiv_invalid_query',retryable=False)
@@ -183,29 +231,118 @@ def _rank_results(entries,meta):
     return result
 
 
-def arxiv_search(query, count=12, *, sort='relevance', field='all'):
+def _primary_results(query, count, sort, field, backup):
+    if ARXIV_ID.fullmatch(query):
+        entries = _request_arxiv(query, 1, sort, field, backup=backup)
+        # 显式指定的版本必须一致，不能拿最新版本冒充。
+        return [item for item in entries if item['id'] == query or
+                re.sub(r'v\d+$', '', item['id']) == query][:1]
+    if sort != 'relevance' or arxiv_query.ADVANCED.search(query):
+        return _request_arxiv(query, count, sort, field)
+
+    limit = max(count, 50 if len(query.split()) <= 2 else 24)
+    entries = _request_arxiv(query, limit, sort, field, backup=backup)
+    if not entries:
+        simpler = arxiv_query.fallback_terms(query)
+        if simpler:
+            entries = _request_arxiv(simpler, limit, sort, field, backup=backup)
+            for item in entries:
+                item['fallback_terms'] = simpler
+    return entries
+
+
+def _search_candidates(query, count, sort, field, backup):
+    failure = None
+    try:
+        entries = _primary_results(query, count, sort, field, backup)
+    except DiscoveryError as exc:
+        if not backup or exc.code == 'arxiv_invalid_query':
+            raise
+        failure, entries = exc, []
+    if sort != 'relevance' or arxiv_query.ADVANCED.search(query):
+        return entries
+
+    # 简称在摘要和衍生论文中出现频繁。仅补入主标题或完整题名匹配的记录。
+    named = re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{1,39}', query) and sum(c.isupper() for c in query) >= 2
+    supplement = named and not any(arxiv_query.title_rank(query, p['title'])[1] for p in entries)
+    if backup and (not entries or supplement):
+        try:
+            extra = datacite.search(query, count)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            extra = []
+        if entries:
+            extra = [p for p in extra if arxiv_query.title_priority(query, p['title']) >= 2]
+        entries.extend(extra)
+    if failure and not entries:
+        raise failure
+
+    # 仅调整题名匹配层级，同层保留上游相关性顺序。
+    unique = {}
+    for item in entries:
+        base_id = re.sub(r'v\d+$', '', item['id'])
+        unique.setdefault(base_id, item)
+    return sorted(unique.values(), key=lambda item: arxiv_query.title_rank(query, item['title']),
+                  reverse=True)[:count]
+
+
+def arxiv_search(query, count=12, *, sort='relevance', field='all', backup=False):
     if sort not in ('relevance','newest','recommended') or field not in ('all','title'):
         raise ValueError('请选择有效的检索排序与范围。')
-    query = query.strip()
+    query = arxiv_query.normalize(query)
+    backup = bool(backup and sort == 'relevance' and not arxiv_query.ADVANCED.search(query)
+                  and '"' not in query and not arxiv_query.HAN.search(query))
     key=_search_cache_key(query,sort,field)
+    if backup:
+        key += ':datacite'
     cached = _read_search_cache(key,count)
     state = 'cached'
     def ranked():
-        return _rank_results(cached['results'],{'source':'arxiv','cache_state':state,
-                              'fetched_at':cached['fetched_at'],'sort':sort,'field':field})
+        results = _rank_results(cached['results'],{'source':'arxiv','cache_state':state,
+                              'fetched_at':cached['fetched_at'],'sort':sort,'field':field,
+                              'query':query})
+        # 缩写搜索的前几页常被后续工作占满。补回近期核对过的同名主标题，并单独保留其来源时间。
+        if (backup and re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{1,39}', query)
+                and sum(c.isupper() for c in query) >= 2
+                and not any(arxiv_query.title_rank(query, p['title'])[1] for p in results)):
+            origin = _cached_title(query, 1)
+            if origin:
+                hit = _rank_results(origin['results'], {'source':'arxiv', 'cache_state':'cached',
+                    'fetched_at':origin['fetched_at'], 'sort':sort, 'field':field, 'query':query})[0]
+                hit['cached_title'] = True
+                base = re.sub(r'v\d+$', '', hit['id'])
+                results = [hit] + [p for p in results if re.sub(r'v\d+$', '', p['id']) != base][:count-1]
+        for item in results:
+            if item.get('catalog') == 'datacite':
+                item['retrieval'] = {**item['retrieval'], 'source':'datacite'}
+                item['reason'] = 'DataCite · arXiv 题名检索'
+            if ARXIV_ID.fullmatch(query):
+                item['reason'] = ('DataCite · ' if item.get('catalog') == 'datacite' else '') + 'arXiv 编号匹配'
+            elif sort == 'relevance' and not arxiv_query.ADVANCED.search(query):
+                level = arxiv_query.title_priority(query, item['title'])
+                if level:
+                    label = {3:'完整题名匹配', 2:'主标题匹配', 1:'标题含检索词'}[level]
+                    item['reason'] = label + ' · ' + item['reason']
+        return results
     if cached and cached['age'] < FRESH_SECONDS:
+        return ranked()
+    # 刚查过同一篇文章时，文件名、完整题名和编号之间可以直接复用结果。
+    match = _cached_title(query, count) if backup else None
+    if match and match['age'] < FRESH_SECONDS and (ARXIV_ID.fullmatch(query) or len(query.split()) >= 5):
+        cached = match
         return ranked()
     with SEARCH_LOCK:
         cached = _read_search_cache(key,count)
         if not cached or cached['age'] >= FRESH_SECONDS:
             try:
-                entries = _request_arxiv(query,count,sort,field)
+                entries = _search_candidates(query,count,sort,field,backup)
                 fetched_at = datetime.now(timezone.utc).isoformat()
                 cached = {'results':entries,'fetched_at':fetched_at}
                 CACHE[(key,count)] = cached
                 db.execute('INSERT OR REPLACE INTO discovery_cache VALUES(?,?,?,?)',(key,count,fetched_at,db.encode(entries)))
                 state = 'fresh'
             except DiscoveryError as exc:
+                if match and (not cached or not cached['results'] or match['age'] < cached['age']):
+                    cached = match
                 if not cached or not cached['results'] or exc.code=='arxiv_invalid_query':
                     raise
                 state = 'stale'

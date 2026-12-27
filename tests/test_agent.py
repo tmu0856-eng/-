@@ -168,18 +168,85 @@ def test_private_planning_content_never_leaks_in_stream(client, monkeypatch):
 
 def test_external_discovery_separate_from_primary_evidence(client, monkeypatch):
     turns(monkeypatch, {'role':'assistant','tool_calls':[call('search_arxiv', {'query':'attention'})]}, {'role':'assistant','content':'done'})
-    monkeypatch.setattr(research, 'arxiv_search', lambda *a: [{'id':'1706.03762v7','title':'Metadata only','summary':'Not full text','retrieval':{'cache_state':'stale'}}])
+    monkeypatch.setattr(research, 'arxiv_search', lambda *a, **kw: [{'id':'1706.03762v7','title':'Metadata only','summary':'Not full text','retrieval':{'cache_state':'stale'}}])
     response = client.post('/api/ask', json={'question':'Find related papers', 'agent':True,'allow_external':True}).json()
     assert response['mode'] == 'insufficient' and response['sources'] == []
     assert response['discoveries'][0]['retrieval']['cache_state'] == 'stale'
 
 
+def test_lookup_only_skips_unrelated_local_citations_and_generation(client, monkeypatch):
+    filename = 'Kang_VGent_Visual_Grounding_via_Modular_Design_for_Disentangling_Reasoning_and_CVPR'
+    def search(query, count, *, backup):
+        assert query == filename and backup
+        return [{'id':'2512.11099v1', 'title':'VGent: Visual Grounding'}]
+    monkeypatch.setattr(research, 'arxiv_search', search)
+    monkeypatch.setattr(llm, 'configured', lambda:False)
+    result = client.post('/api/ask', json={'question':'联网查找这篇论文并给出标题和链接 '+filename,
+                         'agent':True, 'allow_external':True}).json()
+    assert result['mode'] == 'discovery' and '2512.11099v1' in result['answer']
+    assert not result['sources'] and result['tool_calls'] == 1
+    assert agent.arxiv_query.lookup_request('请解释 1706.03762 的实验结果') is None
+    assert agent.arxiv_query.lookup_request('请查找 arXiv:1706.03762 的标题和链接') == 'arXiv:1706.03762'
+
+
 def test_discovery_failure_is_a_tool_result_not_fabricated_papers(client, monkeypatch):
-    def fail(*a):
+    def fail(*a, **kw):
         raise research.DiscoveryError('arXiv 暂时不可用')
     monkeypatch.setattr(research, 'arxiv_search', fail)
     output, _, _, status = agent.Session(['alpha'], True).execute('search_arxiv', '{"query":"attention"}')
     assert status == 'failed' and 'error' in output and 'papers' not in output
+
+
+def test_two_truncations_keep_discoveries_and_original_sources(client, monkeypatch):
+    turns(monkeypatch, {'role': 'assistant', 'tool_calls': [
+        call('search_evidence', {'query': 'Adam'}),
+        call('search_arxiv', {'query': 'Adam'}, 'c2')]}, {'role': 'assistant', 'content': 'done'})
+    searches, attempts = [], []
+
+    def search(query, count, *, backup):
+        assert backup
+        searches.append(query)
+        return [{'id': '1706.03762v7', 'title': 'Candidate only'}]
+
+    def stream(*a, **kw):
+        attempts.append(kw['timeout'])
+        yield '临时结论 ||| S1\n'
+        raise llm.IncompleteOutput('输出被截断')
+
+    monkeypatch.setattr(research, 'arxiv_search', search)
+    monkeypatch.setattr(llm, 'complete_stream', stream)
+    events = list(agent.run('Adam?', ['alpha'], True))
+    assert len(attempts) == 2 and attempts[1] <= attempts[0]
+    assert searches == ['Adam']
+    assert [e['data']['tool'] for e in events if e['event'] == 'step'].count('retry_synthesis') == 1
+    assert events[-1]['event'] == 'result'
+    result = events[-1]['data']
+    assert result['mode'] == 'evidence_only' and '临时结论' not in result['answer']
+    assert result['discoveries'][0]['title'] == 'Candidate only'
+    assert [s['paper_id'] for s in result['sources']] == ['alpha']
+    assert result['sources'][0]['bbox'] == [10, 20, 100, 200]
+
+
+def test_tool_plan_overflow_uses_scoped_local_search(client, monkeypatch):
+    def overflow(*args, **kwargs):
+        raise llm.ToolPlanLimit('计划过长')
+
+    monkeypatch.setattr(llm, 'tool_turn', overflow)
+    final_claim(monkeypatch)
+    result = list(agent.run('Adam optimizer', ['alpha'], True))[-1]['data']
+    assert result['mode'] == 'generated'
+    assert result['bounded'] and result['tool_calls'] == 1
+    assert [s['paper_id'] for s in result['sources']] == ['alpha']
+
+
+def test_discovery_budget_limits_network_only(client, monkeypatch):
+    searches = []
+    monkeypatch.setattr(research, 'arxiv_search', lambda q, n, **kw: searches.append(q) or [])
+    session = agent.Session(['alpha'], True)
+    for query in ('Adam optimizer', 'adam   OPTIMIZER', 'Adam optimizer 2', 'third query'):
+        session.execute('search_arxiv', json.dumps({'query': query}))
+    assert searches == ['Adam optimizer', 'Adam optimizer 2']
+    assert session.execute('search_evidence', '{"query":"Adam"}')[3] == 'done'
 
 
 def test_stream_preserves_actual_steps_on_generation_failure(client, monkeypatch):
